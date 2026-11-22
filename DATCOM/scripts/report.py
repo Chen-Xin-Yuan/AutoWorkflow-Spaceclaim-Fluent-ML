@@ -742,8 +742,10 @@ def print_geometry_brief(meta):
     g = meta["geometry_m"]
     d = meta["derived"]
     ref = meta["reference"]
+    # 控制台这一行只用 cp936 能编码的字符：Windows 中文终端里 `m²` 会让 print 抛
+    # UnicodeEncodeError，把整批算例判成 FAILED（txt / png 里仍写 m²）。
     print(f"    几何: L = {g['L']:.3f} m, D = {g['D']:.3f} m, L_N = {g['L_N']:.3f} m, "
-          f"SREF = {ref['sref_m2']:.6f} m², LREF = {ref['lref_m']:.3f} m, "
+          f"SREF = {ref['sref_m2']:.6f} m^2, LREF = {ref['lref_m']:.3f} m, "
           f"XCG = {ref['xcg_m']:.3f} m")
     print(f"    头型: {_nose_shape_text(d)}")
     # 翼型按本次算例的 meta 打印：同一批里可以有 hex 和 naca 两种截面混跑，
