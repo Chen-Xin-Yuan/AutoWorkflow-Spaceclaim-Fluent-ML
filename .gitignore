@@ -54,12 +54,11 @@
 # ---------------------------------------------------------------
 # 四、依赖
 #     体积大且可重装；实际版本记录见 docx/dependency-inventory.json。
-#     fluent_meshing 的 _deps 与 .mesh_inspect_deps* 是互不相容的两套环境，
+#     fluent_meshing 的 _deps 与 .mesh_inspect_deps_313 是互不相容的两套环境，
 #     两者都不入库，避免在仓库里被误合并。
 # ---------------------------------------------------------------
 node_modules/
 _deps/
-.mesh_inspect_deps/
 .mesh_inspect_deps_313/
 
 # ---------------------------------------------------------------

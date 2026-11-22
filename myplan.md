@@ -197,7 +197,7 @@
   2. 分类变量编码（`fin_section_type`、`nose_shape`）与按种类分段的翼型参数；
   3. 采集规则：按后验标准差比值选点 + 两两去重，替代"到最近邻居距离 > 0.15"；
   4. `scripts/train.py` 改为调用 `ML_training/`，k-NN 降级为 baseline 对照，不删；
-  5. 环境归属：GP 依赖（numpy / scikit-learn 或等价）装进哪个独立环境必须写清，**不得混用** `fluent_meshing/_deps`（PyFluent 的 3.10/3.11 环境）或 `.mesh_inspect_deps`。
+  5. 环境归属：GP 依赖（numpy / scikit-learn 或等价）装进哪个独立环境必须写清，**不得混用** `fluent_meshing/_deps`（PyFluent 的 3.10/3.11 环境）或 `fluent_meshing/.mesh_inspect_deps_313`（网格核验的 3.13 环境）。
 - **卡在哪**：`cfd_task` 现在 8 条全 `pending`，**0 条 passed**，没有真实高保真样本可训（依赖 C.4）。可以先用 `runs/low/` 里那 8 条 DATCOM 结果做管线连通性原型，但 §6.3 规定第一版只用高保真，不能拿它冒充正式训练集。
 - **依赖**：C.4（真样本）、新环境（第 5 条）。
 - **验收**：

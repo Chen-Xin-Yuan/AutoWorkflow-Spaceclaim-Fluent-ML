@@ -181,7 +181,7 @@ cmd /c fluent_meshing\run_meshing.cmd --geometry D:\stage\missile.scdoc --run-id
 | `repairing` | 修理中 | 审核不通过，或进程非正常消失；子智能体修完再送审 |
 | `queued` | 排队中 | **审核通过**，可被下一流程领取 |
 
-`running` / `reviewing` / `rejected` / `passed` / `cancelled` **已删除**。"谁在跑"靠两样东西：
+"谁在跑"靠两样东西：
 `claimed_at`（领取标记，`UPDATE ... WHERE claimed_at IS NULL` 的 rowcount 判成功）与
 `task_process` 里的 pid。
 

@@ -35,10 +35,6 @@
       "urllib3-2.8.0": "2.8.0",
       "zipp-4.1.0": "4.1.0"
     },
-    ".mesh_inspect_deps": {
-      "h5py-3.16.0": "3.16.0",
-      "numpy-2.5.3": "2.5.3"
-    },
     ".mesh_inspect_deps_313": {
       "h5py-3.16.0": "3.16.0",
       "numpy": "2.5.1 (from the local CPython 3.13 interpreter)"
@@ -54,7 +50,7 @@
       "recordedIn": "fluent_meshing/.mesh-inspect-python",
       "version": "CPython 3.13",
       "pythonPath": ".mesh_inspect_deps_313",
-      "note": "The recorded .mesh_inspect_deps tree is built for CPython 3.12 (ABI-tagged .pyd files), so the exported mesh is inspected with this separate 3.13 target. The two environments are never combined."
+      "note": "The exported mesh is inspected with this separate CPython 3.13 target so the PyFluent environment stays isolated; the two environments are never combined. The earlier CPython 3.12 tree (.mesh_inspect_deps, numpy 2.5.3 + h5py 3.16.0) went unused and was removed on 2026-11-22."
     }
   }
 }

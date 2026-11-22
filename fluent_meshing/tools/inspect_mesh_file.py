@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Inspect an exported mesh file with the isolated .mesh_inspect_deps environment."""
+"""Inspect an exported mesh file with the isolated .mesh_inspect_deps_313 environment."""
 from __future__ import annotations
 import json
 import os
