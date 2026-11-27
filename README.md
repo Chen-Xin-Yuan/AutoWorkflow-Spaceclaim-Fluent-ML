@@ -1,153 +1,637 @@
-# 单阶段手动运行接口
+# 导弹气动流水线 · 人工使用手册
 
-本文件只讲一件事：**绕过 dispatcher，单独跑某一个阶段的脚本**，用什么命令、传什么参数、产物落在哪里、怎么判断跑通了。
-管线调度、数据库入库、审核流程不在本文范围（只有状态转移在 §5 做了索引）；下列参数值以各脚本前部「输入 / 输出 / 参数配置」区为准（参数以代码为准，本文只做索引）。
+本文说明如何将数值写入输入表，并在 PowerShell 中按顺序执行命令完成整个流程——建库 → 建模 → 网格生成 → DATCOM 低保真气动，并明确各步骤的产物位置与通过判据。
 
-## 0. 三个阶段共用的约定
-
-| 项目 | 约定 |
-| --- | --- |
-| 运行根 | `data_lib/runs/high/<stage>/<run-id>/`（`workspace.json` 的 `dataRoot`） |
-| run-id | 库里是 `<geometry_id>__<condition_id>__<时间戳>`（UTC）；手工不传时脚本自生成 `run-<UTC 时间戳>-<8 位十六进制>` |
-| 运行目录 | 必须**不存在**。脚本是独占创建，目录已存在直接失败 |
-| 失败留证 | 整个运行目录被移到 `feedback/<stage>/<run-id>/`，去那里找日志和证据 |
-| 验收 | 脚本自己打印逐条判据；只有退出码 0 才算通过，进程退出码本身不被当作几何/网格正确的证明 |
-| 时间戳 | 一律 UTC，由脚本自己生成 |
-
-环境：Windows；ANSYS 安装位置从 `AWP_ROOT<数字>` / `AWP_ROOT` / 本机 setup 配置解析，不要把安装路径写进命令行或文档。
-
-**转发壳**（可选）：`scripts\run.ps1` 只是下面三节入口的薄转发，参数原样透传，适合不想记长路径时用。它同时也能转发管线脚本（`db` `watch` `control` `dispatch` `review` `train` `docs`）与 MCP 入口（`spaceclaim-mcp`）；13 个 mode 各自的落点见 §6。
-
-```powershell
-.\scripts\run.ps1 spaceclaim --list                  # == node spaceclaim\scripts\missile.mjs --list
-.\scripts\run.ps1 spaceclaim --L 3.69 --out D:\tmp\try
-.\scripts\run.ps1 fluent_meshing --geometry D:\stage\missile.scdoc --stop-after surface
-.\scripts\run.ps1 verify-spaceclaim --out D:\tmp\vsc             # == verify-geometry.mjs
-.\scripts\run.ps1 verify-meshing -Geometry D:\stage\missile.scdoc # 必须先给 -Geometry，没有默认模型
-```
-
-若报 `running scripts is disabled on this system`（执行策略为 Restricted），用 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run.ps1 <mode> ...`，或者直接用第 1、2 节里的原始命令。
+- 本文只涉及**手工运行**，不涉及派发器、审核子智能体与自动排队（那部分的索引留在附录 A / 附录 B）。
+- 所有命令都在**工作区根目录**（`D:\2_my_sci_train`）执行；脚本通过 `__file__` 推导路径，不依赖当前目录。
+- **参数以代码为准**：本文所列默认值来自各脚本前部的「输入 / 输出 / 参数配置」区、schema 默认值与数据库中的实际行。发现文档和代码不一致时改文档，不改代码。
+- ANSYS 安装位置一律从 `AWP_ROOT<数字>` / `AWP_ROOT` / 本机 setup 配置解析，**不得将安装路径写入命令行或本文**。
 
 ---
 
-## 1. SpaceClaim 建模
+## 0. 全流程一览
+
+| # | 步骤 | 说明 | 命令入口 | 产物根 |
+| --- | --- | --- | --- | --- |
+| 1 | 写输入表 | 在 `data_lib\inputs\*.csv` 中填写 23 列数值 | 手工编辑（Excel / 记事本） | `data_lib\inputs\` |
+| 2 | 入库 | 表 → `missile.db`，同时计算 `geometry_id` / `condition_id` | `python scripts\db.py import` | `data_lib\datasets\SQLite\missile.db` |
+| 3 | 建模 | 16 个几何参数 → SpaceClaim 模型 `.scdoc` | `node spaceclaim\scripts\missile.mjs` | `data_lib\runs\high\spaceclaim\<run-id>\` |
+| 4 | 网格生成 | `.scdoc` → Fluent 网格 `.msh.h5`（按工况计算边界层） | `cmd /c fluent_meshing\run_meshing.cmd` | `data_lib\runs\high\fluent_meshing\<run-id>\` |
+| 5 | 低保真气动 | 几何 + 来流 → DATCOM 系数表 | `python DATCOM\scripts\01_batch_datcom.py` | `data_lib\runs\low\<geometry_id>\` |
+| 6 | 高保真求解 | 网格 + 工况 → CFD 系数 | **脚本未实现**（见 §8） | `data_lib\runs\high\fluent_solution\` |
+
+两条关键事实：
+
+1. **第 5 步与第 3、4 步互相独立**：DATCOM 只用数据库里的几何参数和来流，不读模型、不读网格。若只需气动数据，可在入库后直接执行第 5 步。
+2. **入库仅写入数据库，不生成模型、不生成网格**：`import --table low` 只写 `datcom_task`，`--table high` 只写 `cfd_task`。后续每一步都需要手工执行命令（派发器执行的是同样的命令）。
+
+---
+
+## 1. 环境准备（只做一次）
+
+| 组件 | 要求 | 怎么配 |
+| --- | --- | --- |
+| 操作系统 | Windows | — |
+| Python（管线 / DATCOM） | 3.13，装 `pandas` | PATH 里的 `python` 即可（本机 3.13.14 / pandas 3.0.5）；`scripts\db.py` 只用标准库 |
+| Node.js | 18+（SpaceClaim 建模） | `node -v` 能出版本；`spaceclaim\node_modules` 要已就位（`cd spaceclaim; npm install`） |
+| ANSYS SpaceClaim | 2024 R1（本机实测 `AWP_ROOT241`） | 由 `AWP_ROOT<数字>` 解析，或跑一次首次配置（见下） |
+| ANSYS Fluent | 2024 R1，需要 `AWP_ROOT241` | 环境变量设好 |
+| Python 3.10/3.11 | 跑 Fluent Meshing（PyFluent 装在 `fluent_meshing\_deps`） | 路径写进 `fluent_meshing\.python-path`（gitignore，见下文） |
+| Python 3.13 + `h5py` | 独立复核网格（`.mesh_inspect_deps_313`） | 路径写进 `fluent_meshing\.mesh-inspect-python` |
+| DATCOM | **不需要装**，`DATCOM\datcom_bin\datcom.exe` 随仓库带 | 确认该文件存在即可 |
+
+**SpaceClaim 首次配置**（在 `spaceclaim` 目录里跑一次，把本机安装位置记进 `%LOCALAPPDATA%\ansys-scdmdoc-mcp\config.json`）：
+
+```powershell
+cd spaceclaim
+npm install          # 只第一次需要
+npm run setup        # 打开本机配置页：选一个 AWP，或手填 SpaceClaim.exe
+cd ..
+```
+
+解析顺序（没有配置文件也能跑，只要设了环境变量）：`SCDM_EXECUTABLE` > 本机配置 > `AWP_ROOT<版本>` > `AWP_ROOT`。都没有时报 `SpaceClaim.exe not found`。
+
+**两个解释器配置文件**（都在 `fluent_meshing\`，都被 gitignore，换机器必须重建）：
+
+```powershell
+# 写 PyFluent 用的 3.10/3.11 解释器（一行，绝对路径）
+Set-Content fluent_meshing\.python-path 'D:\ProgarmFile\Python310\python.exe'
+
+# 写网格复核用的 3.13 解释器（一行，绝对路径；h5py 在 .mesh_inspect_deps_313 里）
+Set-Content fluent_meshing\.mesh-inspect-python 'C:\Users\<你>\AppData\Local\Programs\Python\Python313\python.exe'
+```
+
+也可以不改文件，用环境变量临时指定：`FLUENT_MESH_PYTHON`、`MESH_INSPECT_PYTHON`。
+
+**控制台编码**：本机 PowerShell 是 cp936（GBK）。
+
+- 报 `'gbk' codec can't encode character ...`：某行输出里有 GBK 编不出来的字符。先 `$env:PYTHONUTF8=1` 再跑。
+- 中文打印成 `�����Ŀ¼` 这种乱码：脚本按 UTF-8 输出、控制台按 GBK 解释。先 `chcp 65001` 再跑（只影响显示，不影响产物文件——产物一律是 UTF-8）。
+
+---
+
+## 2. 第 1 步：写输入表
+
+输入表是**唯一的人工数值入口**。两张表结构完全一样（23 列），只是流向不同：
+
+| 文件 | 列数 | `import --table` | 任务表 | 使用方 |
+| --- | --- | --- | --- | --- |
+| `data_lib\inputs\low_fidelity.csv` | 23 | `low` | `datcom_task` | DATCOM 低保真气动（§7） |
+| `data_lib\inputs\high_fidelity.csv` | 23 | `high` | `cfd_task` | Fluent 求解（§8，脚本未实现） |
+
+### 2.1 23 列是什么
+
+| 列 | 单位 | 含义 |
+| --- | --- | --- |
+| `L_N` | m | 鼻锥长度（落到 `$AXIBOD LNOSE`） |
+| `L` | m | 轴向总长（也是边界层设计用的特征长度；`LCENTR = L - L_N`） |
+| `D` | m | 机身直径（`DNOSE` / `DCENTR` / `LREF`） |
+| `L_W` | m | 前舵轴向位置（`$FINSET1 XLE`） |
+| `C_RW` | m | 前舵根弦 |
+| `C_TW` | m | 前舵梢弦（小于 0.001 m 会被自动抬到 0.001 m 并给提示） |
+| `B_W` | m | 前舵展长 |
+| `L_F` | m | 后舵轴向位置 |
+| `C_RF` | m | 后舵根弦 |
+| `C_TF` | m | 后舵梢弦 |
+| `B_F` | m | 后舵展长 |
+| `fin_section_type` | — | 翼型种类：`hex`（六边形）或 `naca`。**必填** |
+| `thickness_percent` | % | 最大厚度占当地弦长百分比（两种翼型都用） |
+| `flat_percent` | % | **仅 `hex`**：平直段占弦长百分比（决定 LFLATU / LMAXU） |
+| `le_radius` | m | **仅 `hex`**：前缘圆角半径（只进 DATCOM 与几何身份，不进 SpaceClaim） |
+| `le_radius_index` | 整数 0–9 | **仅 `naca`**：前缘半径指数 |
+| `max_thickness_tenths` | 整数 2–6 | **仅 `naca`**：NACA 四位码的厚度数字 |
+| `nose_shape` | — | 头型：`cone`（锥）或 `ogive`（切线卵形）。**必填** |
+| `mach` | — | 马赫数，不能为负 |
+| `alpha_deg` | 度 | 攻角 |
+| `altitude_m` | m | 高度（DATCOM 按这个高度出大气参数） |
+| `origin` | — | `human`（默认，留空也算）或 `active_learning` |
+| `label` | — | 工况标签，建议写 `C01`、`C02`……便于在产物中识别 |
+
+要点：
+
+- **一行 = 一个几何 × 一个来流**。同一个几何要 4 个攻角就写 4 行，前 18 列保持不变。
+- `hex` 和 `naca` 的六个翼型列**互斥**：`hex` 行只填 `thickness_percent` / `flat_percent` / `le_radius`，`naca` 行只填 `thickness_percent` / `le_radius_index` / `max_thickness_tenths`，另一组留空。混写会被数据库的 CHECK 约束挡住。
+- 数值会被**量化到 6 位小数**再算身份哈希：改第 7 位小数不会产生新几何，改第 6 位就会。
+- 文件编码必须是 **UTF-8 带 BOM、CRLF**。用 Excel 直接存 `.csv` 就是这个格式；用记事本存要选“带有 BOM 的 UTF-8”。
+- 表头**不能改名、不能删列**（列顺序可以不变就最好不变；读入按列名匹配，多余列会被忽略并提示）。
+
+### 2.2 先校验，再入库
+
+入库前先执行试运行：
+
+```powershell
+python scripts\db.py import --table low --dry-run
+```
+
+正常输出（当前表内容）：
+
+```text
+试运行（未写库）：D:\2_my_sci_train\data_lib\inputs\low_fidelity.csv
+  读入 4 行 → datcom_task
+  新增几何 1、新增工况 4、新增任务 4、已存在跳过 0
+```
+
+`--dry-run` 里的数字只统计**文件里**有多少个几何 / 工况 / 任务组合，不查库；所以同一份表反复试运行，数字都是这一份表的。真实 `import` 打的才是「新增 vs 已存在」——同一份表导第二遍会变成「新增 0 / 已存在跳过 4」。
+
+只要有一行不合格，脚本**整份不写**（退出码 2），并打印第几行错在哪。常见拒绝原因：
+
+| 报错 | 原因 |
+| --- | --- |
+| `缺少参数 fin_section_type` / `nose_shape` | 这两列不能空，且只能取 `hex` / `naca`、`cone` / `ogive` |
+| `参数 le_radius_index 必须是整数` | NACA 的三个参数里 `le_radius_index`、`max_thickness_tenths` 必须是整数 |
+| `参数 thickness_percent 必须在 [0, 40] 内` | 超范围；`flat_percent` 是 [0, 100] |
+| `输入表缺少列：…` | 表头被改了或少了列，按 §2.1 补回 23 列 |
+
+### 2.3 只想验证一组几何参数、不想碰表
+
+把 16 个参数和来流各写成一份 JSON 文件，直接问库要 `geometry_id` / `condition_id`：
+
+```powershell
+# geom.json：16 个参数（hex 用 flat_percent + le_radius；naca 换成 le_radius_index + max_thickness_tenths）
+# {"L_N":0.49,"L":3.69,"D":0.18,"L_W":1.72,"C_RW":0.23,"C_TW":0.06,"B_W":0.23,
+#  "L_F":3.2,"C_RF":0.38,"C_TF":0.19,"B_F":0.22,"fin_section_type":"hex",
+#  "thickness_percent":4.462,"flat_percent":64.6,"le_radius":0.05,"nose_shape":"cone"}
+# cond.json：{"mach":0.8,"alpha_deg":4,"altitude_m":0}
+
+python scripts\db.py identify --geometry-file D:\tmp\geom.json --condition-file D:\tmp\cond.json
+```
+
+输出是几何 / 工况的规范串和两个 id（这套参数对应 `g48ee1449b30c` / `c808b07935e6d`）。**必须用文件传**：PowerShell 调外部程序时会吃掉内联 JSON 里的双引号，`--geometry-json '{"L":3.69}'` 一定报 `Expecting property name enclosed in double quotes`。
+
+---
+
+## 3. 第 2 步：建库、入库、移植数据库
+
+### 3.1 三个命令
+
+```powershell
+python scripts\db.py init                 # 建表（幂等；库文件不存在时会新建）
+python scripts\db.py import --table low   # 导入低保真表 → datcom_task
+python scripts\db.py import --table high  # 导入高保真表 → cfd_task
+python scripts\db.py check                # 48 项自检，全过才说明库是健康的
+```
+
+- `init` 会建 12 张表、6 个索引，并写入 `schema_version`（当前 4）。**幂等**，可重复执行；旧版本数据库会沿登记的迁移链逐版升级，缺少任一环节即拒绝修改结构。
+- `import` 是**追加型 + 幂等**：再导一次同样的表，结果是「新增几何 0、新增工况 0、新增任务 0、已存在跳过 4」。它不会删行、不会清状态、不会动已有记录。
+- `import` 要求库已存在，所以新机器顺序是 `init` → `import`。
+- `check` 里的项包括：WAL / 外键 / `integrity_check`、表与索引齐全、schema 版本、三态词表、`mesh_task` 按工况唯一、`geometry_id` 与冻结值一致、钳位在哈希之前……当前 48 项全过。
+
+### 3.2 "移植数据库"到底移植什么
+
+数据库即一个文件：`data_lib\datasets\SQLite\missile.db`（约 200 KB）。有两种方式：
+
+**A. 整库迁移（推荐，保留全部历史）**
+
+```powershell
+# 正常关闭后只有 missile.db 一个文件；看到 -wal / -shm 说明还有连接没关，等它退干净再拷
+Copy-Item data_lib\datasets\SQLite\missile.db D:\backup\missile.db
+
+# 新机器：放进同样的相对路径即可，路径由 workspace.json 的 database 字段决定
+```
+
+**B. 从输入表重建（只有几何 / 工况 / 任务）**
+
+```powershell
+python scripts\db.py init
+python scripts\db.py import --table low
+python scripts\db.py import --table high
+python scripts\db.py check
+```
+
+两者的差别如下：
+
+| | A 整库复制 | B 从表重建 |
+| --- | --- | --- |
+| 几何 / 工况 / 任务行 | ✅ | ✅ 输入表参数相同即可重算出相同 id |
+| `geometry_id` / `condition_id` | ✅ 不变 | ✅ 不变（由参数哈希，与库无关） |
+| 模型 / 网格路径、`review` 审核史、`report` 上报单、运行史 | ✅ | ❌ 不保留 |
+| 迁移中的旧备份 | ⚠️ 目录里 `missile.db.pre_v4.bak`、`missile.db.bak_pre_v4-*` 是升级前的快照，**不得作为输入使用** | — |
+
+**库路径优先级**：`--database <path>` > 环境变量 `MISSILE_DB` > `workspace.json` 的 `database` 字段。工作区根同理：环境变量 `MISSILE_WORKSPACE` > `scripts/` 的上一级。因此迁移到新机器时，只要目录结构一致，`workspace.json` 无需修改。
+
+### 3.3 从库中取数（手工运行的参数来源）
+
+逐条抄写 16 个参数容易出错。三步即可自动拼装：
+
+```powershell
+$g = "g48ee1449b30c"                       # 目标几何
+
+# ① 把任务表导成一张宽表：每行 = 几何 16 参数 + 来流 3 参数 + 两个 id
+python scripts\db.py export --format cases-csv --out data_lib\runtime\batch_inputs\all_cases.csv
+
+# ② 导入 PowerShell，按 geometry_id 取第一行（同一几何的多行仅来流不同，前 18 列相同）
+$rows = Import-Csv data_lib\runtime\batch_inputs\all_cases.csv
+$r    = $rows | Where-Object { $_.geometry_id -eq $g } | Select-Object -First 1
+$r | Format-List geometry_id, L_N, L, D, fin_section_type, nose_shape, Ma, alpha_deg, altitude_m
+
+# ③ 后续步骤见 §4、§5：可将 $r.L、$r.L_N 等直接作为变量使用
+```
+
+这张导出表是**只读视图**，每次 `export` 都会整张重写；`geometry_id` / `condition_id` 由库按参数算出，不得手工修改，也不得将其作为输入再次导入。
+
+### 3.3.1 如何查询参数对应的 id
+
+`import` 不会打印 id（它只报新增/已存在的条数），id 由参数哈希生成，无法目视判断。可通过导出表查询：
+
+```powershell
+$rows = Import-Csv data_lib\runtime\batch_inputs\all_cases.csv
+# 列出全部几何
+$rows | Select-Object -Property geometry_id, L, fin_section_type, nose_shape -Unique | Format-Table
+# 列出全部工况
+$rows | Select-Object -Property condition_id, label, Ma, alpha_deg, altitude_m -Unique | Format-Table
+# 列出指定几何可用的工况
+$rows | Where-Object { $_.geometry_id -eq "g48ee1449b30c" } |
+        Select-Object condition_id, label, Ma, alpha_deg, altitude_m | Format-Table
+```
+
+`label` 即输入表中填写的 `C01`、`C02`……需要运行某一工况时，使用该行对应的 `condition_id`。
+
+`export` 还有两种格式：`--format index`（写 `data_lib\index.json` 只读索引）、`--format queue`（写交接指针，手工运行不需要）。加 `--status pending|repairing|queued` 可仅导出指定状态的行（默认 `all`）。
+
+### 3.4 修改数值的方式
+
+**改表 → 重新 `import` → 重新 `export`**。不得修改导出的 CSV，也不得直接修改数据库中的数值：
+
+- 改了任一几何参数 → 算出来的是**新** `geometry_id`，旧模型 / 旧网格仍然挂在旧 id 下（这是设计，不是 bug：历史证据不回填）。
+- 改了来流（马赫 / 攻角 / 高度）→ 生成新 `condition_id`，仅新增若干任务行，几何不变。
+- 需要重新执行已过审的任务 → `python scripts\db.py requeue --help`（手工运行不需要，索引见附录 B）。
+
+⚠️ **从输入表删除行不会删除库中的行**：`import` 为追加型，从 CSV 中删除某一行后，对应的几何 / 工况 / 任务仍保留在库中，`export` 仍会导出。当前即处于该状态：两张输入表各只含 1 个几何（`g48ee1449b30c`），库中却有 2 个几何——`g692bcb5d5e50` 是更早版本的表留下的历史行，执行 DATCOM 时仍会被一并导出（因此需要 2 次 `datcom.exe`）。如需删除，需要另行执行写库操作（`db.py` 目前没有删行子命令），手工运行阶段建议仅增不删。
+
+---
+
+## 4. 第 3 步：SpaceClaim 建模
 
 **入口**：`spaceclaim\scripts\missile.mjs`（在 `spaceclaim` 目录内等价于 `npm run missile`）
 
+### 4.1 命令
+
+参数取自数据库，每次运行一个几何：
+
 ```powershell
-# 看全部开关、默认值和优化区间（JSON，不起 SpaceClaim）
-node spaceclaim\scripts\missile.mjs --list
+# —— 变量：几何 id 从 §3.3 的导出表中选取；时间戳一律 UTC
+$g     = "g48ee1449b30c"
+$stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd'T'HHmmss'Z'")
+$runId = "${g}__shared__$stamp"        # 几何级产物，中段写 shared
+$csv   = "data_lib\runtime\batch_inputs\all_cases.csv"
+python scripts\db.py export --format cases-csv --out $csv | Out-Null
+$r     = Import-Csv $csv | Where-Object { $_.geometry_id -eq $g } | Select-Object -First 1
+$fin   = @{ hex = "hexagon"; naca = "naca" }[$r.fin_section_type]
 
-# 全默认值跑一次建模
-node spaceclaim\scripts\missile.mjs
+# —— 拼命令：11 个主尺寸 + 翼型 + 头型
+$modelArgs = @(
+  "spaceclaim\scripts\missile.mjs",
+  "--out",  "data_lib\runs\high\spaceclaim",
+  "--run-id", $runId,
+  "--name",  "${g}_spaceclaim.scdoc",
+  "--L_N", $r.L_N, "--L", $r.L, "--D", $r.D, "--L_W", $r.L_W,
+  "--C_RW", $r.C_RW, "--C_TW", $r.C_TW, "--B_W", $r.B_W,
+  "--L_F", $r.L_F, "--C_RF", $r.C_RF, "--C_TF", $r.C_TF, "--B_F", $r.B_F,
+  "--fin_section", $fin,
+  "--thickness_percent", $r.thickness_percent,
+  "--nose_shape", $r.nose_shape
+)
+if ($r.fin_section_type -eq "hex") {
+  $modelArgs += @("--flat_percent", $r.flat_percent)
+} else {
+  $modelArgs += @("--le_radius_index", $r.le_radius_index,
+                  "--max_thickness_tenths", $r.max_thickness_tenths)
+}
 
-# 改几个几何参数再跑
-node spaceclaim\scripts\missile.mjs --L 3.69 --D 0.18 --thickness_percent 4.462 --out D:\tmp\try
-
-# 用上一次运行留下的 params.json 复盘（--preset 优先级低于命令行开关）
-node spaceclaim\scripts\missile.mjs --preset data_lib\runs\high\spaceclaim\<run-id>\params.json
-
-# 只生成 params.json + model.py，不启动 SpaceClaim（最快的迭代方式）
-node spaceclaim\scripts\missile.mjs --generate-only --out D:\tmp\gen
+node @modelArgs
+"exit=$LASTEXITCODE"
 ```
 
-**选项**
+也可以直接传开关参数（省略即取默认值）：
 
-| 选项 | 默认 | 说明 |
+```powershell
+node spaceclaim\scripts\missile.mjs --L 3.69 --D 0.18 --thickness_percent 4.462 --flat_percent 64.6 --out D:\tmp\try
+node spaceclaim\scripts\missile.mjs --list                 # 列出全部开关 / 默认值 / 优化区间（JSON，不启动 SpaceClaim）
+node spaceclaim\scripts\missile.mjs --generate-only --out D:\tmp\gen   # 只写 params.json + model.py，不启动（最快的调试方式）
+node spaceclaim\scripts\missile.mjs --preset data_lib\runs\high\spaceclaim\<run-id>\params.json   # 复用上一次运行的参数
+```
+
+### 4.2 参数从哪里来
+
+| 类别 | 开关 | 来源 |
 | --- | --- | --- |
-| `--<几何参数>` | 见 `--list` | 一次一个开关，省略取默认值；命令行 > `--preset` |
-| `--preset <file.json>` | 空 | 预设文件；接受裸参数对象或上次生成的 `params.json` |
-| `--out <dir>` | `data_lib/runs/high/spaceclaim` | 产物根，最终目录是 `<out>/<run-id>` |
-| `--run-id <id>` | 自生成 | 想和库里/审核对齐时显式传三段式 id |
-| `--name <file.scdoc>` | `missile.scdoc` | 只允许叶子文件名 |
-| `--generate-only` | 关 | 只写 `params.json` / `model.py` 和运行清单，不启动 SpaceClaim |
-| `--timeout <ms>` | 300000 | SpaceClaim 单次执行超时 |
-| `--json` | 关 | 机读输出 |
-| `--list` | — | 打印默认值、优化区间、几何字段名后退出 |
+| 16 个几何参数 | `--L_N` `--L` `--D` `--L_W` `--C_RW` `--C_TW` `--B_W` `--L_F` `--C_RF` `--C_TF` `--B_F` `--thickness_percent` `--flat_percent`（hex）/ `--le_radius_index`、`--max_thickness_tenths`（naca） `--fin_section` `--nose_shape` | 数据库的 `geometry` 行 |
+| 建模实现参数 | `--k_nose`(0.005) `--k_tip`(0.002) `--fin_phase` `--root_overlap` `--le_mode` | `DATCOM\scripts\missile_spec.py` 的配置区 |
+| 流场域参数 | `--enclosure_shape` `--enclosure_radius` `--enclosure_front` `--enclosure_back` `--boi_radius` `--boi_front` `--boi_back` `--model_placement` `--model_offset` | 同上；网格阶段直接用它们生成的命名选择（`missile-boi` 等），调整网格参数时优先修改此处 |
+| 运行控制 | `--out`（默认 `data_lib/runs/high/spaceclaim`） `--run-id`（默认自生成 `run-<UTC>-<8位hex>`） `--name`（默认 `missile.scdoc`） `--timeout`（300000 ms） `--generate-only` `--json` | 命令行 |
 
-**开关来自哪里**：`spaceclaim\lib\missile-schema.mjs`，加参数只需要改那里，CLI / MCP / `params.json` 同步生效。
-16 个几何参数：`L_N` `L` `D` `L_W` `C_RW` `C_TW` `B_W` `L_F` `C_RF` `C_TF` `B_F`（11 个长度）+ `fin_section` + `thickness_percent` + 截面参数（`hexagon` 用 `flat_percent`；`naca` 用 `le_radius_index`、`max_thickness_tenths`）+ `nose_shape`。
-此外，建模实现参数（`k_nose` `k_tip` `fin_phase` `root_overlap` `le_mode`）和流场域参数（`enclosure_*` `boi_*` `model_placement` `model_offset`）也从这个入口传入——网格阶段直接用它们生成的命名选择，所以调试网格时先在这里改。
-当前实现范围：`nose_shape` 只有 `cone`；`le_mode` 只有 `trailing_aligned`；`fin_section` 支持 `naca` 和 `hexagon`。
+**命名约定**：产物文件名建议 `<geometry_id>_spaceclaim.scdoc`（审核要求以 `geometry_id` 开头）；仅手工运行且不入库时文件名可自行指定；但在下一步输入 Fluent 之前必须复制为 `missile.scdoc`（原因见 §5.2）。
 
-**前置**：`SpaceClaim.exe` 按 `SCDM_EXECUTABLE` > `npm run setup` 存下的本机配置 > `AWP_ROOT<版本>` > `AWP_ROOT` 顺序解析；都没有时报 `SpaceClaim.exe not found`。首次配置跑 `npm run setup`（在 `spaceclaim` 目录内），页面里选 AWP 或手填 `SpaceClaim.exe`。API CHM 同理，顺序是 `SCDM_CHM` > setup 配置 > `AWP_ROOT<版本>`。
+当前实现范围：`nose_shape` 只有 `cone`；`le_mode` 只有 `trailing_aligned`；`fin_section` 支持 `naca` 与 `hexagon`。
 
-**产物**（`<run-id>/` 内）：`params.json`、`model.py`、`<name>.scdoc`、`run.json`、`result.json`，脚本报错时还有 `diagnostic.txt`；`request.json`、预览图、`error.txt` 不保留。`run.json` 里是 `status` + `verification.runtimeVerified` + 产物清单（含 sha256），`result.json` 里是实测体积/面积/整弹质心 `measurements.centerOfMassM`（弹尖起算）。
+### 4.3 产物
 
-**验收**：控制台逐条打印 `通过/失败  判据  :: 详情`，最后一行给出产物目录。退出码 `0` 通过、`1` 验收未通过（产物保留在运行目录）、`2` 参数非法或调用错误。
+`data_lib\runs\high\spaceclaim\<run-id>\` 下：
 
-**旁路工具**
-
-| 命令 | 用途 |
+| 文件 | 内容 |
 | --- | --- |
-| `node spaceclaim\scripts\verify-geometry.mjs [--out <dir>] [--timeout <ms>]` | 圆周阵列 fixture 端到端验证 SpaceClaim 通路（不是整弹几何） |
-| `npm run verify:real` | 只验证 CHM 检索链路，不启动 SpaceClaim |
-| `npm run smoke` | MCP 协议 smoke（需要 CHM 环境） |
+| `<name>.scdoc` | 模型本体（下一步的输入） |
+| `params.json` | 本次实际生效的全套参数（含推导出的 `hex_flat_start/end`、实际用到的圆角半径） |
+| `model.py` | 交给 SpaceClaim 执行的 SCDM Python |
+| `run.json` | `status` + `verification.runtimeVerified` + 产物清单（含 sha256） |
+| `result.json` | 实测体积 / 面积 / 整弹质心 `measurements.centerOfMassM`（弹尖起算） |
+| `diagnostic.txt` | 仅在报错时生成，第一条异常即为根因 |
+
+`request.json`、预览图与 `error.txt` 不保留。
+
+### 4.4 验收
+
+控制台逐条打印 `通过/失败  判据  :: 详情`，最后一行输出产物目录。退出码：
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 通过（几何自洽、实体数、体积/面积变化均在阈值内） |
+| `1` | 验收未通过（产物保留在运行目录，查看 `run.json` 中的失败判据） |
+| `2` | 参数非法或调用错误 |
+
+常见失败原因：`flat_percent` 取值过低会使尾缘圆角被钳制到下限，并留下无法删除的小碎面（实测 `flat_percent` 60.995 会留下 24 个碎面）；此时应将 `flat_percent` 调整回 64.6 附近后重跑。**几何参数改变后必须重新建模，不得跨 id 复用旧模型。**
+
+### 4.5 可选：点云（供训练使用，手工运行可跳过）
+
+```powershell
+python DATCOM\scripts\04_pointnet_demo.py --geometry-id $g
+```
+
+产物在 `data_lib\datasets\point_clouds\<geometry_id>\`（一个几何一个目录，目录名即标识；不提供 `--geometry-id` 时进入演示模式，直接平铺写入根目录）。
 
 ---
 
-## 2. Fluent Meshing 网格
+## 5. 第 4 步：Fluent Meshing 网格生成
 
-**入口**：`fluent_meshing\run_meshing.cmd`（批处理，必须经 cmd 启动；PowerShell 里用 `cmd /c` 或 `& .\fluent_meshing\run_meshing.cmd ...`）
+网格**按工况分别生成**：同一几何在不同马赫数下边界层首层高度相差一个量级，共用一份网格必然有工况落在 y+ 目标之外。因此每次运行对应一个几何 × 一个工况。
+
+### 5.1 计算该工况的边界层设计值
+
+公式与参数只有一份：`fluent_meshing\boundary_layer.py`。手工运行时直接从库中计算（与派发器使用同一函数，保证审核比对的是同一组数值）：
 
 ```powershell
-# 最小调用（--geometry 必填，没有默认模型）
-cmd /c fluent_meshing\run_meshing.cmd --geometry D:\stage\missile.scdoc
-
-# 断点调试：画到局部尺寸就停，保留会话上手看
-cmd /c fluent_meshing\run_meshing.cmd --geometry D:\stage\missile.scdoc --stop-after sizing --show-gui --keep-fluent
-
-# 与库里对齐的运行目录和产物名
-cmd /c fluent_meshing\run_meshing.cmd --geometry D:\stage\missile.scdoc --run-id <run_id> `
-    --out data_lib\runs\high\fluent_meshing\<run_id>\<geometry_id>_mesh.msh.h5
+$cid = "cc0bead8ebf3d"      # 工况 id，取自 §3.3 的导出表
+$blJson = python -c "import sys,json;sys.path.insert(0,'fluent_meshing');sys.path.insert(0,'scripts');import db,boundary_layer as bl;conn=db.connect(db.resolve_database(None));print(json.dumps(bl.design_for_condition(conn,sys.argv[1],sys.argv[2]).as_dict()))" $g $cid
+$bl = $blJson | ConvertFrom-Json
+"首层高度 $($bl.first_height_mm) mm / $($bl.n_layers) 层 / 增长率 $($bl.growth_rate) / y+ $($bl.y_plus_target)"
 ```
 
-**参数**
+如只需查看公式，可不连库（纯标准库，PATH 中的 `python` 即可执行）：
+
+```powershell
+python fluent_meshing\boundary_layer.py --length 3.69 --mach 0.8 --altitude 0
+python fluent_meshing\boundary_layer.py --describe      # 只打印参数与公式出处
+```
+
+设计值来源：由 ISA 标准大气计算密度 / 温度 / 声速 / 黏度 → Reynolds → Schlichting 平板 Cf → 壁面剪切 → 摩擦速度 → 首层高度 ≈ 2 × 质心距离 y。默认 `y+ = 1.0`、增长率 `1.2`、层数钳制在 `[8, 60]`。L = 3.69 m、Ma 0.8、海拔 0 m 的设计结果为 **首层 0.00383 mm、42 层、堆叠厚度 40.5 mm**。
+
+### 5.2 准备输入 Fluent 的模型副本
+
+**文件名主干必须为 `missile`**：Fluent 以文件名主干拼接 face zone label，而 `Add Local Sizing` 要的 label 是写死的 `missile_body`、`missile_nose`、`missile_nose_tip`、`missile_fin`、`missile-boi`。直接输入 `<geometry_id>_spaceclaim.scdoc` 会得到 `<geometry_id>_spaceclaim-missile_body` 一类的 label，sizing 阶段报 Unknown exception。
+
+因此需先将已通过验收或刚生成的模型复制为 `missile.scdoc`，放入独立的暂存目录：
+
+```powershell
+$src = "data_lib\runs\high\spaceclaim\$runId\${g}_spaceclaim.scdoc"
+$staged = "data_lib\runtime\model_stage\$runId\missile.scdoc"
+New-Item -ItemType Directory -Force (Split-Path $staged) | Out-Null
+Copy-Item $src $staged
+```
+
+这样做还有一项好处：**原始 `.scdoc` 保持只读**。SpaceClaim 文档一旦被重新保存（界面打开后保存、读取器写回缓存），字节内容即改变，`run.json` 中的 sha256 随之失配，证据链失效。
+
+### 5.3 执行网格生成
+
+`.cmd` 必须经 `cmd /c` 启动：
+
+```powershell
+$meshRunId = "${g}__${cid}__$stamp"           # 网格按工况生成，中段为 condition_id
+$meshOut   = "data_lib\runs\high\fluent_meshing\$meshRunId\${g}_mesh.msh.h5"
+
+cmd /c fluent_meshing\run_meshing.cmd `
+    --geometry $staged `
+    --run-id   $meshRunId `
+    --out      $meshOut `
+    --condition-id $cid `
+    --first-height $bl.first_height_mm `
+    --layers       $bl.n_layers `
+    --growth-rate  $bl.growth_rate `
+    --y-plus-target $bl.y_plus_target
+"exit=$LASTEXITCODE"
+```
+
+最小调用（全部使用默认值，产物名为 `missile_mesh.msh.h5`）：
+
+```powershell
+cmd /c fluent_meshing\run_meshing.cmd --geometry D:\stage\missile.scdoc
+```
+
+分段调试：运行到指定步骤停止，便于打开界面检查。
+
+```powershell
+cmd /c fluent_meshing\run_meshing.cmd --geometry D:\stage\missile.scdoc `
+    --stop-after sizing --show-gui --keep-fluent
+```
+
+### 5.4 参数
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `--geometry <file>` | 必填 | 导入的 `.scdoc`；相对路径按调用时工作目录解析 |
-| `-n` / `--processors <n>` | 12 | Fluent 进程数（不是线程数，一进程一物理核） |
-| `--run-dir <dir>` | 自生成 | 显式运行目录，必须不存在；优先级高于 `--run-id` |
-| `--run-id <id>` | 自生成 | 三段式 id，运行目录落 `data_lib/runs/high/fluent_meshing/<id>/` |
-| `--out <file>` | `<run-dir>/missile_mesh.msh.h5` | 网格产物路径，必须不存在 |
-| `--start-timeout <s>` | 300 | 等 Fluent 启动就绪 |
-| `--timeout <s>` | 900 | 整个网格流程总时限（超时杀整棵进程树） |
-| `--keep-fluent` | 关 | 结束时不关 Fluent 会话（配合 `--show-gui` 手查） |
+| `--geometry <file>` | **必填** | 导入的 `.scdoc`（文件名主干必须是 `missile`） |
+| `-n` / `--processors <n>` | 12 | Fluent 进程数（非线程数，一进程对应一物理核） |
+| `--run-id <id>` | 自生成 | 运行目录位于 `data_lib\runs\high\fluent_meshing\<id>\` |
+| `--run-dir <dir>` | 自生成 | 显式运行目录，必须**不存在**；优先级高于 `--run-id` |
+| `--out <file>` | `<run-dir>/missile_mesh.msh.h5` | 网格产物路径，必须**不存在**（脚本不覆盖已有文件） |
+| `--first-height <mm>` / `--layers <n>` / `--growth-rate <g>` / `--y-plus-target <y+>` | 不传则回落到 `mesh_missile.py` 的 `P_BOUNDARY_LAYER` 固定值（`FirstHeight` 0.07 mm、12 层、增长率 1.2）——该值仅供手工调试，**按工况算出的设计值必须显式传入** | 边界层设计值；手工运行时按 §5.1 计算后传入 |
+| `--condition-id <id>` | 不传 | 仅写入产物记录，供审核核对“该网格对应哪个工况” |
+| `--start-timeout <s>` | 300 | 等待 Fluent 启动就绪 |
+| `--timeout <s>` | 900 | 整个网格流程总时限（超时终止整棵进程树） |
+| `--keep-fluent` | 关 | 结束时保留 Fluent 会话（配合 `--show-gui` 手工检查） |
 | `--show-gui` | 关 | 显示 Fluent 界面 |
 | `--draw-size-control <true\|false>` | true | 局部尺寸控制是否画尺寸框 |
-| `--stop-after <step>` | 不设 | 画到指定步骤就停：`import` / `sizing` / `surface` / `describe` / `share` / `regions` / `update-regions` / `bl` / `volume` |
+| `--stop-after <step>` | 不设 | `import` / `sizing` / `surface` / `describe` / `share` / `regions` / `update-regions` / `bl` / `volume` |
 
-**两条硬约束**
+**解释器**：`FLUENT_MESH_PYTHON` > `fluent_meshing\.python-path` > `%LOCALAPPDATA%\Programs\Python\Python310|311` > `py -0p` 中发现的 3.10/3.11。启动器将 `PYTHONPATH` 指向 `fluent_meshing\_deps`（PyFluent 安装于此，**不支持 3.13**）。Fluent 固定为 2024 R1，需要 `AWP_ROOT241`。
 
-1. **模型文件名主干必须是 `missile`**：Fluent 用文件名主干拼 face zone label，`Add Local Sizing` 要的 label 是写死的 `missile_body`、`missile_nose`、`missile_nose_tip`、`missile_fin`、`missile-boi`。把已审模型复制成 `<某个目录>\missile.scdoc` 再喂进去；直接喂 `<geometry_id>_spaceclaim.scdoc` 会因为 label 变成 `<geometry_id>_spaceclaim-missile_body` 之类而报 Unknown exception。
-2. **`--out` 指向的文件必须不存在**，脚本不会覆盖（新运行目录天然满足）。
+### 5.5 产物与验收
 
-**解释器**：`FLUENT_MESH_PYTHON` > `fluent_meshing\.python-path` 里写的路径 > `%LOCALAPPDATA%\Programs\Python\Python310|311` > `py -0p` 找到的 3.10/3.11。启动器把 `PYTHONPATH` 指向 `fluent_meshing\_deps`（PyFluent 装在这里，不能用 3.13）。Fluent 版本固定 2024 R1，需要 `AWP_ROOT241`。
+运行目录 `data_lib\runs\high\fluent_meshing\<run-id>\`：`request.json`、`pipeline.log`、`quality.json`、`quality-native.json`、`validation.trn`、`completed_workflow.wft`（或 `stopped_workflow.wft` / `failed_workflow.wft`）、`supervisor.log`、`run.json`、`mesh-inspection.json`、网格文件本体。
 
-**产物**（运行目录内）：`request.json`、`pipeline.log`、`quality.json`、`quality-native.json`、`validation.trn`、`completed_workflow.wft`（或 `stopped_workflow.wft` / `failed_workflow.wft`）、`supervisor.log`、`run.json`、`mesh-inspection.json`、网格文件。失败时整目录移到 `feedback/fluent_meshing/<run-id>/`。
+stdout 最后一行为 JSON：`{"status","runId","runDir","verification"}`。`PASSED` 要求两道**独立**检查全部通过：
 
-**验收与输出**：stdout 最后一行是 JSON：`{"status","runId","runDir","verification"}`。`PASSED` 需要两道独立检查都过：
-1. worker 内检查：正交质量下限（`mesh_validation.MINIMUM_ORTHOGONAL_QUALITY`）、边界 zone `inlet`/`outlet`/`wall`、唯一的非空流体 cell zone、导弹壁面 zone 非空；
-2. 主管进程用**另一个隔离环境**（`.mesh_inspect_deps_313` + `.mesh-inspect-python` 或 `MESH_INSPECT_PYTHON`）把写出的 `.msh.h5` 重新读一遍，核对单元数和 zone 名。
+1. worker 内检查：正交质量下限、边界 zone `inlet`/`outlet`/`wall`、唯一的非空流体 cell zone、导弹壁面 zone 非空；
+2. 主管进程用**另一个隔离环境**（`.mesh_inspect_deps_313` + `.mesh-inspect-python`）重新读取写出的 `.msh.h5`，核对单元数与 zone 名。
 
-第 2 道缺解释器会直接判 `FAILED`（"isolated mesh-inspection interpreter is not configured"）。退出码：`0` 为 `PASSED`/`STOPPED`，`1` 失败（含超时、验收不过），`2` 运行目录创建失败。
+第 2 道检查缺少解释器时会直接判为 `FAILED`（`isolated mesh-inspection interpreter is not configured`），因此 §1 中的两份解释器配置文件必须存在。退出码：`0` = `PASSED` / `STOPPED`，`1` = 失败（含超时、验收不过），`2` = 运行目录创建失败。
 
-**单文件复核工具**
+**单独复核一个网格文件**（不启动 Fluent）：
+
+```powershell
+cmd /c fluent_meshing\mesh_check.cmd data_lib\runs\high\fluent_meshing\<run-id>\<geometry_id>_mesh.msh.h5
+```
+
+辅助排查工具：
 
 | 命令 | 用途 |
 | --- | --- |
-| `cmd /c fluent_meshing\mesh_check.cmd <mesh.msh.h5>` | 用隔离解释器读网格，打印维度/单元数/区域 JSON，不启动 Fluent |
-| `python fluent_meshing\tools\probe_regions.py --geometry <file.scdoc> [-n N]` | 起会话打印导入后的 label / region / zone 名，排查命名问题 |
-| `python fluent_meshing\tools\compare_with_reference.py <new.wft> [<ref.wft>]` | 把生成的 workflow 文件和历史参考逐任务对比 |
+| `python fluent_meshing\tools\probe_regions.py --geometry <file.scdoc> [-n N]` | 启动会话并打印导入后的 label / region / zone 名称，用于排查命名问题 |
+| `python fluent_meshing\tools\compare_with_reference.py <new.wft> [<ref.wft>]` | 将生成的 workflow 与历史参考逐任务对比 |
 
 ---
 
-## 3. Fluent Solution 求解
+## 6. 第 5 步：DATCOM 低保真气动计算
 
-**现状：还没有可运行脚本。** `fluent_solution\` 目录为空，`scripts\dispatch.py` 的 `UNIMPLEMENTED_STAGES` 里写着「求解脚本未实现（计划 P5 只建骨架）」，`--stage fluent_solution` 会**明确拒绝启动**（状态不改）并写上报单；`watch.py` 见到 `queued` 的网格也只打印「跳过 fluent_solution：……求解脚本未实现」，不会假装成功。
+**入口**：`DATCOM\scripts\01_batch_datcom.py`。本步骤**不需要模型与网格**，只需库中存在几何与来流。使用 PATH 中的 `python`（本机 3.13，已安装 pandas），不依赖 `fluent_meshing\_deps` 或 `.mesh_inspect_deps_313`。
 
-在脚本补齐之前，求解只能在 Fluent 里手工算。已经定下来、写脚本时要遵守的接口：
+### 6.1 执行顺序
+
+```powershell
+# 1) 从库导出这一批的输入表（24 列 = 23 列输入去掉 origin、再加 geometry_id / condition_id）
+python scripts\db.py export --format cases-csv --out data_lib\runtime\batch_inputs\all_cases.csv
+
+# 2) 先确认本批内容：几个几何、几个高度、几组马赫 × 攻角（不写盘）
+python DATCOM\scripts\01_batch_datcom.py --input data_lib\runtime\batch_inputs\all_cases.csv --list
+#    当前输出摘要：算例总数 2（即 2 个几何），每个几何为「1 个高度 × 4 个攻角 = 4 个组合」；
+#    马赫 0.8、攻角 3/4/5/6 度、高度 0 m，并逐个列出 11 个主尺寸与翼型/头型摘要
+
+# 3) 只生成 for005.dat 与几何核对图，不调用 datcom.exe（验证输入卡片时先执行该步骤）
+python DATCOM\scripts\01_batch_datcom.py --input data_lib\runtime\batch_inputs\all_cases.csv --dry-run
+
+# 4) 正式运行（当前库导出 8 行 = 2 个几何 × 4 个工况 → 2 次 datcom.exe 调用）
+python DATCOM\scripts\01_batch_datcom.py --input data_lib\runtime\batch_inputs\all_cases.csv
+
+# 演示入口：不读取输入表，使用 DATCOM\scripts\demo_cases.py 中的固定算例
+python DATCOM\scripts\01_batch_datcom.py --demo
+python DATCOM\scripts\01_batch_datcom.py --demo --mach 2.0 2.2 --alpha 4.0 6.0 --alt 5000
+```
+
+`--input` 的相对路径以**工作区根**为准，也支持绝对路径。脚本默认的 `--input` 仍为已退役的 `data_lib\inputs\cases.csv`（18 列，文件已删除），因此**正式运行必须显式指定 `--input`**，否则报「找不到输入总表」。
+
+### 6.2 批量规模
+
+**一次 `datcom.exe` 调用 = 一个 `geometry_id` + 一个 `altitude_m`**，一次调用即计算该组的全部 `Ma` × `alpha_deg` 组合。因此：
+
+```
+调用次数 = 几何数 × 高度数
+```
+
+分组由脚本按输入表自动完成，无需拆分文件或编写循环。
+
+### 6.3 参数
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--input <csv>` | `data_lib\inputs\cases.csv`（已退役，正式运行必给） | 输入表；相对路径以工作区根为准 |
+| `--list` | — | 只打印算例与工况组合后退出，不写盘 |
+| `--dry-run` | 关 | 只生成输入卡片到 `data_lib/runs/low/<几何>/`，不调用 `datcom.exe`（会覆盖同名 `_for005.dat`） |
+| `--demo` | 关 | 用 `DATCOM\scripts\demo_cases.py` 的固定算例，不读输入表 |
+| `--params <json...>` / `--name <id>` / `--mach` / `--alpha` / `--alt` | 见 `demo_cases.py` | 仅 `--demo` 下有效；`--name` 只能配单个 `--params` |
+| `--run-id <id>` | `<geometry_id>__shared__<UTC 时间戳>` | 只在单个算例时允许指定 |
+| `--timeout <s>` | 300 | 单算例超时秒数 |
+
+### 6.4 运行前即拦截的错误
+
+- 同一 `geometry_id` 的 11 个主尺寸、翼型（`hex` / `naca`）、头型（`cone` / `ogive`）必须一致——翼型/头型是几何身份的一部分；同一批次内允许混用两种翼型与两种头型。
+- 同一 `geometry_id` + `altitude_m` 的来流必须是完整矩形，缺少组合时会列出缺失项。
+- 重复的（几何、工况、高度）行会直接报错。
+- **每个几何每个高度至少给两组攻角**：仅提供一组时，本机 DATCOM 会额外输出一行 α+1°（实测 α = 3° → 输出 3.00 与 4.00），汇总显示「预期 1 条 / 实际 2 条」，退出码 1。
+
+### 6.5 产物
+
+`data_lib\runs\low\<geometry_id>\` 下：
+
+| 文件 | 内容 |
+| --- | --- |
+| `<geometry_id>_aero_coefficients.csv` | **唯一一张系数总表**，各高度、各工况合并（当前 20 列）：`geometry_id` / `condition_id` / `altitude_m` + `马赫数` / `攻角(度)` / `飞行高度(m)` + 11 个主尺寸的中文列 + `升力系数CL` / `阻力系数CD` / `俯仰力矩系数CM` |
+| `<geometry_id>_for005.dat` | 实际输入卡片（可追溯至每一张卡片） |
+| `<geometry_id>_for006.dat` | DATCOM 原始输出 |
+| `<geometry_id>_for022.dat` | Tecplot ASCII 几何外形（单位英尺） |
+| `<geometry_id>_geometry_check.txt` / `.png` | 几何核对图与文本 |
+| `<geometry_id>_case_params.json` | 本批实际使用的参数 |
+| `<geometry_id>_datcom.log` | 运行日志 |
+| `<run_id>\run.json` | 每批一份，含 `shape.fin_section` / `shape.nose_shape`，是该批系数所用翼型与头型的唯一一手记录 |
+
+`datcom.exe` 运行时的 `for005/for006/for022` 放在 `data_lib\runs\low\.work\`，运行结束后删除。
+
+**重跑的覆盖规则**：同名归档按几何命名，后一次覆盖前一次；系数总表是**合并**写的，只替换本次算到的工况行，其他高度、其他工况的旧行保留；历史 `run.json` 不删除、不修改。单个算例失败不会中断整批：汇总中标为 `[FAIL]` 并写一份状态为 `FAILED` 的 `run.json`，整批退出码 1。
+
+### 6.6 验收
+
+控制台依次打印几何自检（如 `24/24`）、`for022.dat` 反查、系数互校（CL/CD 与 CN/CA、压心），最后输出「批量运行汇总」。退出码 `0` 表示全部通过，`1` 表示存在失败算例。
+
+---
+
+## 7. 全流程串联：从修改输入表到取得系数
+
+将上述步骤串联执行，通常只需修改 `$g`（几何）与 `$cid`（工况）：
+
+```powershell
+# ===== 0) 前提：本次运行的几何 / 工况 =====
+$g   = "g48ee1449b30c"      # 目标几何（可用 §3.3.1 查询）
+$cid = ""                   # 留空表示使用该几何的第一个工况；也可填入 §3.3.1 查到的 condition_id
+
+# ===== 1) 入库（仅在修改输入表后需要执行；幂等，可重复执行）=====
+python scripts\db.py import --table low --dry-run
+python scripts\db.py import --table low
+
+# ===== 2) 导出 + 取本行参数 =====
+$stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd'T'HHmmss'Z'")
+$csv   = "data_lib\runtime\batch_inputs\all_cases.csv"
+python scripts\db.py export --format cases-csv --out $csv | Out-Null
+$rows = Import-Csv $csv | Where-Object { $_.geometry_id -eq $g }
+if (-not $rows) { throw "库中不存在几何 $g：请先确认输入表已 import，再用 §3.3.1 查询 id" }
+$r    = $rows | Select-Object -First 1
+$fin  = @{ hex = "hexagon"; naca = "naca" }[$r.fin_section_type]
+if (-not $cid) { $cid = $r.condition_id }
+"几何 $g 的第一个工况 = $cid（$($r.label)，Ma $($r.Ma)，α $($r.alpha_deg)°，h $($r.altitude_m) m）"
+
+# ===== 3) 建模 =====
+$modelRunId = "${g}__shared__$stamp"
+$modelArgs = @("spaceclaim\scripts\missile.mjs",
+  "--out","data_lib\runs\high\spaceclaim","--run-id",$modelRunId,
+  "--name","${g}_spaceclaim.scdoc",
+  "--L_N",$r.L_N,"--L",$r.L,"--D",$r.D,"--L_W",$r.L_W,"--C_RW",$r.C_RW,"--C_TW",$r.C_TW,
+  "--B_W",$r.B_W,"--L_F",$r.L_F,"--C_RF",$r.C_RF,"--C_TF",$r.C_TF,"--B_F",$r.B_F,
+  "--fin_section",$fin,"--thickness_percent",$r.thickness_percent,"--nose_shape",$r.nose_shape)
+if ($r.fin_section_type -eq "hex") { $modelArgs += @("--flat_percent",$r.flat_percent) }
+else { $modelArgs += @("--le_radius_index",$r.le_radius_index,"--max_thickness_tenths",$r.max_thickness_tenths) }
+node @modelArgs
+if ($LASTEXITCODE -ne 0) { throw "建模失败，请查看 data_lib\runs\high\spaceclaim\$modelRunId\run.json" }
+
+# ===== 4) 网格生成 =====
+$blJson = python -c "import sys,json;sys.path.insert(0,'fluent_meshing');sys.path.insert(0,'scripts');import db,boundary_layer as bl;conn=db.connect(db.resolve_database(None));print(json.dumps(bl.design_for_condition(conn,sys.argv[1],sys.argv[2]).as_dict()))" $g $cid
+$bl     = $blJson | ConvertFrom-Json
+$meshRunId = "${g}__${cid}__$stamp"
+$staged    = "data_lib\runtime\model_stage\$meshRunId\missile.scdoc"
+New-Item -ItemType Directory -Force (Split-Path $staged) | Out-Null
+Copy-Item "data_lib\runs\high\spaceclaim\$modelRunId\${g}_spaceclaim.scdoc" $staged
+cmd /c fluent_meshing\run_meshing.cmd `
+  --geometry $staged --run-id $meshRunId `
+  --out "data_lib\runs\high\fluent_meshing\$meshRunId\${g}_mesh.msh.h5" `
+  --condition-id $cid --first-height $bl.first_height_mm --layers $bl.n_layers `
+  --growth-rate $bl.growth_rate --y-plus-target $bl.y_plus_target
+if ($LASTEXITCODE -ne 0) { throw "网格失败，请查看 data_lib\runs\high\fluent_meshing\$meshRunId\supervisor.log" }
+
+# ===== 5) DATCOM（与建模/网格无关，可单独跑；这里按全库批量）=====
+python DATCOM\scripts\01_batch_datcom.py --input $csv --list
+python DATCOM\scripts\01_batch_datcom.py --input $csv
+if ($LASTEXITCODE -ne 0) { throw "DATCOM 存在失败算例，请查看 data_lib\runs\low\$g\${g}_datcom.log" }
+
+"全流程完成：模型 $modelRunId / 网格 $meshRunId / 系数 data_lib\runs\low\$g\${g}_aero_coefficients.csv"
+```
+
+注意事项：
+
+- 建模与网格**不共用 run-id**（前者为几何级 `shared`，后者为工况级），此为约定，不应强行对齐。
+- 手工运行**不推进数据库状态**：状态推进仅由 `scripts\dispatch.py` 完成，写库只有 `scripts\db.py` 一个入口。手工运行生成的目录是证据，不构成入库结果。
+- 目录与文件均为**独占创建**：`--run-dir`、`--out`、运行目录三者只要已存在即失败。重跑请更换新的时间戳（上面的 `$stamp` 每次都会变化）。
+- 失败时先检查目录内的日志：建模查看 `run.json` / `diagnostic.txt`，网格查看 `supervisor.log` / `pipeline.log`，DATCOM 查看 `_datcom.log`。经派发器运行时，失败目录会被移至 `feedback\<stage>\<run-id>\`；手工运行不会被移动。
+
+---
+
+## 8. 第 6 步：Fluent Solution 求解（尚未实现）
+
+`fluent_solution\` 目录为空，编写脚本时需遵守的接口已确定：
 
 | 接口 | 位置 / 形状 |
 | --- | --- |
@@ -158,146 +642,81 @@ cmd /c fluent_meshing\run_meshing.cmd --geometry D:\stage\missile.scdoc --run-id
 | 结果 | 只能经审核入库，写进 `cfd_task` 的 `CL` / `CD` / `CM` / `converged` / `residual` |
 | 审核 | `python scripts/review.py --kind solution --run-id <run_id>`（库里必须已有该 `run_id`） |
 
----
-
-## 4. 手工跑时容易踩的点
-
-- **手工运行不推进数据库状态**：状态推进只由 `scripts\dispatch.py` 做，写库只有 `scripts\db.py` 一个入口（`review.py --record` 也只是转调它）。手工跑出来的目录是证据，不是入库结果。
-- **`review.py` 靠 `run_id` 找目录**（`data_lib/runs/high/<stage>/<run-id>/`），并要求库里已有该任务。手工自生成的 `run-...` id 天然对不上，会直接报「库里没有 run_id ... 对应的任务」；想走审核就用 `--run-id <库里那个 id>` 显式指定。
-- **目录和文件都是独占创建**：`--run-dir`、`--out`、运行目录三者只要已存在就失败，重跑就换个新 id。
-- **失败先看 `feedback\<stage>\<run-id>\`**：`run.json` 的 `error`、`supervisor.log`、`pipeline.log`（网格）或 `diagnostic.txt`（建模）里的第一条异常才是根因。
-- **不要按旧文档改参数**：参数以 `workspace.json`、各脚本前部配置区、schema 默认值和数据库里的行为准；本文不含参数表，需要列默认值时跑 `node spaceclaim\scripts\missile.mjs --list` 或看 `fluent_meshing\mesh_runner.py` 前部。
+在脚本补齐之前，求解只能在 Fluent 中手工完成：打开 `fluent_meshing` 产物中的网格，按数据库中的 `condition` 设置边界条件。
 
 ---
 
-## 5. 状态怎么转移
+## 9. 验收与产物速查
 
-四个阶段共用同一套**三态**词表（`scripts/db.py` 的 `TASK_STATUSES`，库内存英文码、文档里写中文）：
-`pending` `repairing` `queued`。
+| 阶段 | 退出码 0 的判据 | 第一检查点 |
+| --- | --- | --- |
+| 入库 | `新增…/已存在跳过…` 打印完成且未出现「有错行」 | `python scripts\db.py check` |
+| 建模 | 逐条判据全 `通过`，`run.json.status` = `PASSED` | `runs\high\spaceclaim\<run-id>\run.json` |
+| 网格 | stdout 最后一行 `status` 为 `PASSED`（两道独立检查） | `runs\high\fluent_meshing\<run-id>\supervisor.log` |
+| DATCOM | 「批量运行汇总」无 `[FAIL]` | `runs\low\<geometry_id>\<geometry_id>_datcom.log` |
+
+进程退出码本身不能作为几何或网格正确的证明，应仅依据脚本打印的逐条判据判断。
+
+---
+
+## 10. 常见故障
+
+| 现象 | 原因 / 处理 |
+| --- | --- |
+| 任何脚本报 `'gbk' codec can't encode character ...` | 控制台为 cp936，某行输出含 GBK 无法编码的字符。先设置 `$env:PYTHONUTF8=1` 后重跑；若由脚本自身输出引起，属于缺陷，需要修复脚本 |
+| 中文输出乱码 `�����Ŀ¼` | 脚本按 UTF-8 输出、控制台按 GBK 解码，执行 `chcp 65001` 后重跑（产物文件不受影响） |
+| 建模报 `SpaceClaim.exe not found` | 未执行 `npm run setup`，也未设置 `SCDM_EXECUTABLE` / `AWP_ROOT<版本>` |
+| 网格报 `Unknown exception` 出现在 sizing | 模型文件名主干不是 `missile`（见 §5.2） |
+| 网格判 `FAILED`：`isolated mesh-inspection interpreter is not configured` | `fluent_meshing\.mesh-inspect-python` 未写入或路径失效 |
+| 网格报 `no python 3.10/3.11 interpreter found` | PyFluent 仅支持 3.10/3.11；请写入 `fluent_meshing\.python-path` 或设置 `FLUENT_MESH_PYTHON` |
+| `运行目录已存在` / `--out 指向的文件已存在` | 独占创建。请更换新的 `--run-id`，或确认未被占用后删除该空目录 |
+| `目录无法删除` | `.\scripts\find-directory-owner.ps1 -Path <目录>` 查明占用该目录的进程 |
+| DATCOM 报「找不到输入总表」 | 未指定 `--input`（默认的 `cases.csv` 已退役并删除） |
+| DATCOM 汇总里「预期 1 条 / 实际 2 条」 | 每个几何每个高度仅提供了一个攻角，需补充至两个及以上 |
+| `import` 报「第 N 行：…」整份未写入 | 修改输入表；`import` 中只要有一行不合规则整份不写 |
+| `运行 scripts is disabled on this system` | 用 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run.ps1 <mode> ...`，或直接使用本文中的原始命令 |
+
+---
+
+## 附录 A：库表与状态词（用于理解日志）
+
+四个阶段共用同一套三态词表（库中存储英文码）：
 
 | 代码 | 中文 | 含义 |
 | --- | --- | --- |
-| `pending` | 待处理 | 已入库 / 刚建行 / 脚本跑完**等审核** |
-| `repairing` | 修理中 | 审核不通过，或进程非正常消失；子智能体修完再送审 |
+| `pending` | 待处理 | 已入库 / 刚建行 / 脚本已完成**待审核** |
+| `repairing` | 修理中 | 审核不通过，或进程非正常消失 |
 | `queued` | 排队中 | **审核通过**，可被下一流程领取 |
 
-"谁在跑"靠两样东西：
-`claimed_at`（领取标记，`UPDATE ... WHERE claimed_at IS NULL` 的 rowcount 判成功）与
-`task_process` 里的 pid。
-
-状态落在四张表上，**同一个词表，四套行**：
+状态记录在四张表上，同一套词表、四组行：
 
 | 阶段 | 状态字段 | 粒度 |
 | --- | --- | --- |
 | SpaceClaim | `geometry_state.model_status` | 按几何 |
-| Fluent Meshing | `mesh_task.status` | 按 **`(geometry_id, condition_id)`** |
+| Fluent Meshing | `mesh_task.status` | 按 `(geometry_id, condition_id)` |
 | Fluent Solution | `cfd_task.status` | 按 `(geometry_id, condition_id)` |
 | DATCOM | `datcom_task.status` | 按 `(geometry_id, condition_id)`，执行时按"几何 + 高度"合批 |
 
-```mermaid
-stateDiagram-v2
-    [*] --> pending: db.py import / train.py 补点 / 脚本跑完
-    pending --> queued: 审核通过（review.py --record → db.record_review）
-    pending --> repairing: 审核不通过 / 僵死回收
-    repairing --> queued: 修完复审通过
-    repairing --> pending: db.py requeue（人工重排）
-    queued --> pending: watch.py 复活（产物被 gc 删过）
-```
+12 张表：`meta` `geometry` `geometry_state` `condition` `mesh_task` `cfd_task` `datcom_task` `review` `report` `training_round` `task_process` `control`。
 
-### 5.1 主路径
+手工运行时不需要关心状态机；如需走审核与派发，入口是附录 B 里的 `watch.py` / `dispatch.py` / `review.py` / `control.py`，规则以 `scripts\db.py`（`TASK_STATUSES` / `CLAIM_GATES` / `SELF_REPAIR_BUDGET` / `record_review`）为准。
 
-| 转移 | 谁做 | 触发条件 | 落库动作 |
-| --- | --- | --- | --- |
-| — → `pending` | `db.py import` / `train.py` / `db.py requeue` | 新行入库、训练补点、人工重排 | 新行 `attempts=0`，`origin='human'` 或 `'active_learning'` |
-| `pending` → `queued` | `review.py --record` → `db.record_review` | 否决性判据全过 | 模型：写 `model_path` + `model_run_id`；网格：写该行情 `mesh_path` + `run_id`；求解 / DATCOM：写 `CL` `CD` `CM`（求解另有 `converged` `residual`）与 `review_id`；事务提交后重写队列指针 |
-| `pending` → `repairing` | 同上 | 任一否决性判据不过 | 路径清空，`run_id` 保留便于反查；超 `SELF_REPAIR_BUDGET` 自动写 `open` 上报单 |
-| `repairing` → `queued` | 子智能体修完后再次审核 | 复审通过 | 同上 |
-| （领取执行） | `dispatch.py` | `claimed_at IS NULL` 且 `status='pending'`（网格还要求建模已过审） | 写 `claimed_at` + 新 `run_id`；进程起来后登记 `task_process` 的 pid |
-| （跑完） | `dispatch.py` | 退出码 0 且 `run.json.status='PASSED'` | **回到 `pending` 等审核**（不是 `queued`），清 `claimed_at`；建模成功还会顺手生成点云 |
+## 附录 B：`scripts\` 各脚本职责
 
-### 5.2 不走主路径的转移
-
-| 转移 | 谁做 | 条件与说明 |
-| --- | --- | --- |
-| `pending` → `repairing`（僵死） | `watch.py` | `claimed_at` 挂着但 pid 已消失（或领取后从未登记 pid 且超过 `CLAIM_ORPHAN_SECONDS`）→ `repairing`、`attempts+1`、写上报单 |
-| （只上报） | `watch.py` | `repairing` 超过 `REPAIR_TIMEOUT_SECONDS`（默认 1800 秒）→ 写 `open` 上报单（按 stage + 几何 + 工况去重），明确打印"已停滞超过 N 分钟 → 上报" |
-| `queued` → `pending` | `watch.py` | 仅当该行还是 `queued` 但产物路径为 NULL（被 `gc` 删过）；领取中的行不动 |
-| 任意 → `pending` | `db.py requeue` | 不删审核历史、不重置重试次数；领取中的行必须先 `control.py stop`；加 `--resolve-reports` 顺手关掉同阶段 `open` 的上报单 |
-| 任意 → `repairing` | `control.py stop` | 杀整棵进程树、**确认进程已死**才改状态（三态里没有 `cancelled`），并写一张 `open` 上报单 |
-| `queued` → `repairing` | `review.py --force --force-reason "<理由>"` | 唯一能重审已过审任务的路，用在产物被下游重新保存、sha256 变了的时候；不带 `--force` 会直接拒绝执行 |
-| （拒绝启动） | `dispatch.py` | 阶段还没实现（现在只有 `fluent_solution`）：不改状态、不启动进程，直接写上报单 |
-
-### 5.3 认领前的前置条件
-
-`pending` 不等于"马上会被领走"，`db._claim_rows` 的查询自带门槛：
-
-- 网格（`mesh_task`）：必须该几何 `model_status='queued'` 且 `model_path` 非空（`CLAIM_GATES`）。
-- 求解（`cfd_task`）：脚本未实现，`watch.py` 明确跳过并打印原因，`dispatch.py` 拒绝启动。
-- DATCOM：一次领走同 `geometry_id` + 同 `altitude_m` 的全部 `pending` 行，**一批一个 `run_id`**（`condition_id` 段写 `shared`）。
-
-### 5.4 另外几个和状态有关的字段
-
-| 字段 | 取值 | 谁改 | 含义 |
-| --- | --- | --- | --- |
-| `claimed_at` | `NULL` / 时间戳 | `db.claim_*` 写入、`mark_task` 清空 | 非空 = 已被某进程领走。**防重复领取的唯一标记** |
-| `control.state` | `running` / `paused` / `stopped` | `control.py start\|pause\|stop` | 是否允许 `watch.py` 继续触发；优先级 `task` > `stage` > `workflow`。这是**开关词**，与任务排队状态无关 |
-| `report.status` | `open` → `resolved` / `dismissed` | 自动开单，`db.py resolve-report` 或 `requeue --resolve-reports` 关闭 | 上报单；同一阶段 + 几何 + 工况同时只允许一张 `open` |
-| `review.verdict` | `passed` / `rejected` | `db.record_review` | **审核结论**，与任务排队状态是两层不同的词 |
-| `training_round.status` | `running` → `passed` / `failed` / `cancelled` | `train.py` | 一轮训练自己的生死，不推动任务状态 |
-| `geometry_state.deletable` | `0` → `1` | `refresh_deletable`（`gc` 的前置判定） | 该几何所有 `cfd_task` 都 `queued`（且网格行都完成）才自动置 1，**只升不降** |
-
-### 5.5 重试次数是怎么数的
-
-- `attempts` 不等于"跑过几次"。审核层用的是 `review` 表里的拒绝记录：同一 `(kind, 几何, 工况)` 上"最后一次 `passed` 之后"有多少条 `rejected`（`db._rejections_since_last_pass`）。
-- 超过 `SELF_REPAIR_BUDGET = 2`——也就是**第 3 次被否决**——`record_review` 会自动写一张 `open` 上报单并停手。`requeue` 不会重置这个计数。
-- `mesh_task` / `cfd_task` / `datcom_task` 有 `attempts` 列（脚本失败或僵死回收时 `+1`）；`geometry_state` **没有** `attempts` 列，建模的重试次数只能从 `review` 表的拒绝记录和 `report` 反查。
-
-以上是索引，真实行为以 `scripts/db.py`（`TASK_STATUSES` / `STAGE_TARGET` / `CLAIM_GATES` / `SELF_REPAIR_BUDGET` / `record_review`）、`scripts/watch.py`（`scan_once`）、`scripts/dispatch.py`（`dispatch_once` / `spawn_once`）、`scripts/control.py`（`cmd_set`）为准。
-
----
-
-## 6. `scripts/` 里各脚本做什么
-
-三条分工原则，先看这三条就不容易用错：
-
-1. **状态只由三个脚本推进**：`watch.py` 排队、`dispatch.py` 执行、`review.py` 判定；`control.py` 只管开关和杀进程。
-2. **库只有一个入口**：所有写操作都走 `scripts/db.py`。别的脚本是 `import db` 或调 `python scripts/db.py <子命令>`，没有第二个 SQL 写入点。
-3. **路径全部相对解析**：脚本用 `__file__` / `$PSScriptRoot` 推工作区根，再读 `workspace.json`；不写机器绝对路径。`snapshot` / `rollback` / `migrate` / `retire-old` / `find-directory-owner` 都把 `DATCOM/` 当受保护路径，路径落在里面会直接抛错。
-
-### 6.1 管线（Python）
+三条分工原则：**状态仅由 `watch.py`（排队）/ `dispatch.py`（执行）/ `review.py`（判定）推进**；**写库只有 `scripts\db.py` 一个入口**；**路径全部相对解析**（由 `__file__` / `$PSScriptRoot` 推导工作区根，再读取 `workspace.json`）。
 
 | 文件 | 作用 | 常用调用 |
 | --- | --- | --- |
-| `db.py` | **唯一写库入口**。建表与自检、16 参数规范化与哈希身份、`import` / `export`、原子领取、记审核、上报单、重排、启停表、`gc`。同时是被其他脚本 import 的库模块 | `python scripts\db.py check`、`python scripts\db.py gc`、`python scripts\db.py requeue --stage fluent_meshing --geometry-id <id> --condition-id <id>` |
-| `watch.py` | **唯一推进器**。只认 `queued`：建模过审后为每个工况建 `mesh_task` 行、触发网格（起子进程，不阻塞自己）、僵死回收、修理超时上报、复活被 `gc` 删过产物的行。**不启动求解**（未实现，明确跳过并打印原因） | `python scripts\watch.py --once` |
-| `dispatch.py` | **执行器**。原子领一条 `pending`（`claimed_at` 的 rowcount 判成功）、拼阶段命令行、起子进程、超时杀整棵进程树、成功回 `pending` 等审核。DATCOM 按"几何 + 高度"合批；`fluent_solution` 因未实现会明确拒绝。`--spawn` 模式领一条就立刻退出（watch 用，不会被 30 分钟的任务卡住） | `python scripts\dispatch.py --stage spaceclaim --once`、`--spawn` |
-| `control.py` | **启停开关**。`start` / `pause` / `stop` / `status`，优先级 `task` > `stage` > `workflow`；`stop` 用 Win32 终止整棵进程树，确认进程已死才把任务置 `repairing` 并写上报单 | `python scripts\control.py status`、`python scripts\control.py stop --target stage:fluent_meshing` |
-| `review.py` | **审核判据**，四个 `kind`（`model` / `mesh` / `solution` / `datcom`）各一套确定性检查，结果写成 JSON 并逐条打印。网格按工况审：判据 10/11 核 `condition_id` 与边界层设计值。加 `--record` 才调 `db.record_review` 入库；`--force --force-reason` 用于重审已过审的产物 | `python scripts\review.py --kind mesh --run-id <run_id> --record` |
-| `train.py` | **训练一轮 + 提补点**。从 `cfd_task.status='queued'`（审核通过）取样本、训代理模型、把"不确定"的工况写回 `cfd_task`（`origin='active_learning'`、`pending`），并记 `training_round`。目前代理模型是 k-NN 占位，GPR 版见 `myplan.md` §6.4 | `python scripts\train.py --dry-run` |
+| `db.py` | **唯一写库入口**。建表与自检、16 参数规范化与哈希身份、`import` / `export`、原子领取、记审核、上报单、重排、启停表、`gc` | `python scripts\db.py check`、`python scripts\db.py import --table low` |
+| `watch.py` | 唯一推进器。仅处理 `queued`：建模过审后为每个工况创建 `mesh_task` 行、启动网格子进程、僵死回收、恢复被 `gc` 删除过产物的行 | `python scripts\watch.py --once` |
+| `dispatch.py` | 执行器。原子领取一条 `pending`、拼装命令行、启动子进程、超时终止整棵进程树、成功后置回 `pending` | `python scripts\dispatch.py --stage spaceclaim --once` |
+| `control.py` | 启停开关（`start` / `pause` / `stop` / `status`），`stop` 确认进程已终止后才修改状态 | `python scripts\control.py status` |
+| `review.py` | 审核判据，四个 `kind`（`model` / `mesh` / `solution` / `datcom`）各一套确定性检查；加 `--record` 才写入数据库 | `python scripts\review.py --kind mesh --run-id <run_id> --record` |
+| `train.py` | 训练一轮并提取补点（当前为 k-NN 占位实现） | `python scripts\train.py --dry-run` |
+| `run.ps1` | 薄转发壳，13 个 mode：`spaceclaim` / `fluent_meshing` / `verify-spaceclaim` / `verify-meshing` / `spaceclaim-mcp` / `index` / `db` / `watch` / `control` / `dispatch` / `review` / `train` / `docs` | `.\scripts\run.ps1 spaceclaim --list` |
+| `docs.py` | 将参数默认值同步进 README 的 `<!-- AUTO-PARAMS -->` 生成块；块外正文不改动 | `python scripts\docs.py --check` |
+| `snapshot.ps1` / `rollback.ps1` / `migrate.ps1` / `retire-old.ps1` | 备份 / 回滚 / 早期一次性迁移 / 退役旧工作流 | 低频操作，执行前先查看 `--help` 与前置条件 |
+| `find-directory-owner.ps1` | 查询占用目录的进程 | `.\scripts\find-directory-owner.ps1 -Path <目录>` |
+| `compare-models.mjs` | 对比两次建模运行的 `run.json` / `params.json` / `result.json` | `node scripts\compare-models.mjs <基线目录> <对比目录>` |
 
-### 6.2 转发壳与文档同步
-
-| 文件 | 作用 | 常用调用 |
-| --- | --- | --- |
-| `run.ps1` | 薄转发，13 个 mode：`spaceclaim` / `fluent_meshing` / `verify-spaceclaim` / `verify-meshing` / `spaceclaim-mcp` / `index` / `db` / `watch` / `control` / `dispatch` / `review` / `train` / `docs`。`index` 已改指 `db.py export --format index`（`index.mjs` 退役）；`spaceclaim-mcp` 把 stdin/stdout 原样接到 `node spaceclaim\server.mjs`，只走 JSON-RPC | `.\scripts\run.ps1 db check`、`.\scripts\run.ps1 spaceclaim-mcp` |
-| `docs.py` | 把参数默认值同步进 README：只重写 `<!-- AUTO-PARAMS:begin name=… -->` 与 `:end` 之间的生成块，块外散文不动。路径"暂存区优先"——`.readme/<相对路径>` 存在就写它 | `python scripts\docs.py --check`、`python scripts\docs.py --write` |
-
-### 6.3 备份、回滚、迁移、退役（PowerShell）
-
-这四个都是一次性/低频操作脚本，跑之前先看清楚前置条件；`migrate.ps1` 已经执行过，现在会主动拒绝重跑。
-
-| 文件 | 作用 | 前置与副作用 |
-| --- | --- | --- |
-| `snapshot.ps1` | 把指定目录/文件打快照到 `archive\snapshot-<UTC>\`，写 `backup-manifest.json`（含每个文件 sha256） | 默认包含 `spaceclaim`、`fluent_meshing`、`scripts`、`workspace.json`、`AGENTS.md`、`.readme`；`DATCOM/` 会被拒绝 |
-| `rollback.ps1` | 从 `archive\` 下的快照回滚 | 先逐文件校验 sha256 与 `backupVerified`，再把当前目录移到 `rollback-preserved\<时间戳>\` 而不是删除 |
-| `migrate.ps1` | 早期的一次性目录迁移（`-BackupOnly` / `-ResumeSnapshot`） | 已执行；检测到 `data_lib\legacy\migration-manifest.json` 就抛错，改用 `rollback.ps1` |
-| `retire-old.ps1` | 把旧工作流（`mcp_skill\*`、`docs`、`prompt`）移到 `archive\retired-originals-<UTC>\` | 要求 `runs/` 里已有 SpaceClaim 与 Fluent 各自的 PASSED + `runtimeVerified` 验收记录，否则拒绝执行 |
-
-### 6.4 两个排查工具
-
-| 文件 | 作用 | 常用调用 |
-| --- | --- | --- |
-| `find-directory-owner.ps1` | 查"哪个进程占着这个目录"：遍历系统句柄找持有该目录的进程。用于目录删不掉、`--out` 说目录已存在这类问题 | `.\scripts\find-directory-owner.ps1 -Path data_lib\runs\high\fluent_meshing\<run_id>` |
-| `compare-models.mjs` | 对比两次建模运行：`run.json` / `params.json` / `result.json` 里的状态、失败判据、参数来源（preset 还是命令行）、派生几何与实测尺寸 | `node scripts\compare-models.mjs <基线运行目录> <对比运行目录>` |
-
-任何一个 Python 脚本加 `--help` 就是它自己的完整参数表；本文只做职责索引，参数以脚本为准。
+任一 Python 脚本加 `--help` 即可查看完整参数表；本文只做索引，参数以脚本为准。
