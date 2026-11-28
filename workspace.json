@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "dataRoot": "data_lib",
   "feedbackRoot": "feedback",
-  "legacyRoot": "data_lib/legacy",
+  "legacyRoot": "archive/legacy/",
   "inputRoot": "data_lib/inputs",
   "database": "data_lib/datasets/SQLite/missile.db"
 }
