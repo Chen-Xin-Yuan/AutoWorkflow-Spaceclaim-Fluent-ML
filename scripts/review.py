@@ -738,7 +738,7 @@ def review_solution(conn, run_id: str) -> dict:
            f"status={result.get('status')} converged={result.get('converged')}")
 
     # 与 DATCOM 对比：只告警不否决（跨声速区差 20–40% 属正常）
-    # 三态里"已通过审核"是 `queued`（旧 `passed` 已删除）
+    # 状态词表里"已通过审核"是 `queued`（= 已完成；旧 `passed` 已删除）
     datcom = conn.execute(
         "SELECT CL, CD, CM FROM datcom_task WHERE geometry_id=? AND condition_id=?"
         " AND status=?",

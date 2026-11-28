@@ -8,11 +8,11 @@
     stopped   不再领新任务，并终止 `task_process` 里在跑的进程树；任务置 `repairing`
 
 注意 `control` 表的三个词（running / paused / stopped）是**开关**，与任务的排队状态
-（`pending` / `repairing` / `queued`）是两回事，不要混。
+（`pending` / `repairing` / `queued` / `blocked`）是两回事，不要混。
 
-**`stop` 之后任务落到哪**：任务状态词表只剩三态，旧的 `cancelled` 已删除。被杀掉的
-任务一律置 `repairing`（= 需要人/子智能体看，不能自动重排队，否则坏环境会反复烧机），
-并写一条 `open` 的 `report` 说明"被 stop 终止"。要把它们放回队列，用
+**`stop` 之后任务落到哪**：任务状态词表里没有 `cancelled`，旧的 `cancelled` 已删除。
+被杀掉的任务一律置 `repairing`（= 需要人/子智能体看，不能自动重排队，否则坏环境会反复
+烧机），并写一条 `open` 的 `report` 说明"被 stop 终止"。要把它们放回队列，用
 `python scripts/db.py requeue --stage <阶段> --geometry-id <id> [--condition-id <id>]
 --resolve-reports --reason "..."`。这样"叫停"和"自动恢复"仍然是两件事。
 
@@ -35,7 +35,7 @@
     KILL_TIMEOUT_SECONDS   终止进程树后等它消失的上限（验收要求 5 秒内消失）
     KILL_POLL_SECONDS      轮询间隔
     KILL_EXIT_CODE         强杀时写进目标进程的退出码
-    STOPPED_TASK_STATUS    `stop` 之后任务落到哪个状态（只能是 `db.TASK_STATUSES` 之一）
+    STOPPED_TASK_STATUS    `stop` 之后任务落到哪个状态（必须是 `db.TASK_STATUSES` 之一）
     STAGE_WORKFLOW         阶段 → 工作流，决定按工作流停哪些阶段
     PROCESS_* / TH32CS_* / STILL_ACTIVE / ERROR_*（见 §1）
                            Win32 固定常量，不是可调参数，不要按业务需要改
@@ -64,7 +64,7 @@ import db  # noqa: E402  （同目录的 scripts/db.py，唯一的写库入口�
 KILL_TIMEOUT_SECONDS = 5.0
 KILL_POLL_SECONDS = 0.2
 KILL_EXIT_CODE = 1
-# `stop` 之后任务落到哪个状态。三态里没有 cancelled：被杀掉的任务置 repairing
+# `stop` 之后任务落到哪个状态。词表里没有 cancelled：被杀掉的任务置 repairing
 # （需要人看，不自动重排队），并写一条 open 的 report 说明原因。
 STOPPED_TASK_STATUS = "repairing"
 STOPPED_REPORT_REASON = "被 control.py stop 终止（产物保留在 runs/，未入库）"
@@ -74,7 +74,7 @@ STAGE_WORKFLOW = {
     "fluent_solution": "high",
     "datcom": "low",
 }
-assert STOPPED_TASK_STATUS in db.TASK_STATUSES, "STOPPED_TASK_STATUS 必须是三态之一"
+assert STOPPED_TASK_STATUS in db.TASK_STATUSES, "STOPPED_TASK_STATUS 必须是状态词表之一"
 
 # Win32 固定常量（协议值，不是可调参数）
 PROCESS_TERMINATE = 0x0001
@@ -264,7 +264,7 @@ def cmd_set(args, state: str) -> int:
                 failed.append(f"pid {pid}（{run_id}）")
                 continue
             if run is not None:
-                # 三态里没有 cancelled：被杀掉的任务置 repairing（不自动重排队），
+                # 词表里没有 cancelled：被杀掉的任务置 repairing（不自动重排队），
                 # 并开一条 open 的 report 让主智能体看见。要重跑走 db.py requeue。
                 db.mark_task(conn, run, STOPPED_TASK_STATUS, bump_attempts=True)
                 db.record_report(
@@ -349,18 +349,22 @@ def cmd_status(args) -> int:
             ("求解", "cfd_task", "status"),
             ("低保真", "datcom_task", "status"),
         ]
-        header = f"  {'':10}" + "".join(f"{status:>11}" for status in db.TASK_STATUSES)
+        # 列宽按住户最多的词表算（任务表四态）；建模表没有 blocked，该列显示为 0。
+        statuses = db.TASK_STATUSES
+        header = f"  {'':10}" + "".join(f"{status:>11}" for status in statuses)
         print(header + f"{'已领取':>9}")
         for label, table, column in counts:
-            row = {status: 0 for status in db.TASK_STATUSES}
+            row = {status: 0 for status in statuses}
             for item in conn.execute(
                 f"SELECT {column} AS status, COUNT(*) AS n FROM {table} GROUP BY {column}"
             ):
                 row[item["status"]] = item["n"]
             claimed = conn.execute(
                 f"SELECT COUNT(*) FROM {table} WHERE claimed_at IS NOT NULL").fetchone()[0]
-            print(f"  {label:10}" + "".join(f"{row[s]:>11}" for s in db.TASK_STATUSES)
+            print(f"  {label:10}" + "".join(f"{row[s]:>11}" for s in statuses)
                   + f"{claimed:>9}")
+        print("  建模表只有 pending / repairing / queued 三态：blocked（未完成）"
+              "只出现在按工况的三张任务表。")
         print(f"\n  在跑的进程：{conn.execute('SELECT COUNT(*) FROM task_process').fetchone()[0]}"
               "（claimed_at 非空即已领取）")
         return 0

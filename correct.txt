@@ -16,3 +16,8 @@
 5.我需要把下列步骤通过终端就可以执行：
     input->数据库
     
+//
+6.datcom_task表当中不需要result_dir，datcom生成的数据直接放到sqlite里面就行，不需要单独生成一个csv到low文件夹下
+7.对输入表格列origin和label存疑
+8.还要加上export.py能够直接导出数据
+9.似乎不太需要queues目录，脚本可以直接扫描数据库即可

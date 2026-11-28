@@ -8,8 +8,10 @@ sqlite3 连接写**，避免 `database is locked` 与"写了一半"的事务。
 `report`、`control`、`claim`、`gc` 等命令。`watch.py` / `control.py` / `dispatch.py` 不自己
 写 SQL，而是 import 本模块第 10 节的函数，所以"所有写操作只经 db.py"在这一层成立。
 
-状态机只有三态（`TASK_STATUSES`）：`pending`（待处理，含待审核）、`repairing`（审核
-不通过，修理中）、`queued`（审核通过，可被下一流程领取）。"谁正在跑"不靠状态词，靠
+状态词分两套：建模表 `geometry_state` 用 `MODEL_STATUSES`（三态），三张任务表用
+`TASK_STATUSES`（四态，多一个 `blocked`）。`pending` 待处理（含待审核）、`repairing`
+审核不通过正在修理、`queued` 已完成（审核通过，可被下一流程取用）、`blocked` 未完成
+（自修预算耗尽，自动流程停手，等人工）。"谁正在跑"不靠状态词，靠
 `claimed_at` + `task_process` 的 pid 登记：领取是 `UPDATE ... WHERE claimed_at IS NULL`
 的原子写，`rowcount` 判成功，所以同一个任务不会被两个进程同时拿走。网格按
 `(geometry_id, condition_id)` 建行（`mesh_task`），同一几何不同工况各画各的网格。
@@ -77,7 +79,7 @@ DEFAULT_DATABASE_REL = "data_lib/datasets/SQLite/missile.db"
 DATCOM_SCRIPTS_DIR = WORKSPACE_ROOT / "DATCOM" / "scripts"
 
 # ---- 库连接参数 ----
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
 JOURNAL_MODE = "WAL"          # 允许读写并发，`-wal` / `-shm` 不入版本库
 BUSY_TIMEOUT_MS = 5000        # 等锁上限，超时即报错，不重试到天荒地老
 FOREIGN_KEYS = True
@@ -181,15 +183,24 @@ CONTROL_STATES = ("running", "paused", "stopped")
 # 自修重试预算：同一任务连续第 3 次仍不过就写上报单并停手（预算按"每次上报前"计）。
 SELF_REPAIR_BUDGET = 2
 REVIEW_KINDS = ("model", "mesh", "solution", "datcom")
-# 通过的阶段写到哪个队列目录（指针文件，不是产物本体）
-QUEUE_FOR_REVIEW_KIND = {"model": "scdoc_for_fluent", "mesh": "meshing_for_solution"}
-QUEUE_POINTER_SCHEMA_VERSION = 1
 
-# ---- 三态状态词表（四阶段共用，库内存英文码，中文只出现在文档里）----
+# ---- 状态词表（库内存英文码，中文只出现在文档里）----
 # pending    待处理，含"脚本跑完等审核"；审核不通过 → repairing
 # repairing  审核不通过，修理中（子智能体修完再送审）；复审通过 → queued
-# queued     审核通过，可被下一流程领取；领取靠 claimed_at + task_process
-TASK_STATUSES = ("pending", "repairing", "queued")
+# queued     **已完成**：审核通过，可被下一流程取用；领取靠 claimed_at + task_process
+# blocked    **未完成**：自修预算耗尽仍不过，自动流程停手，等人工处理
+# 两套词表：建模是几何级、只有三态；按工况的三张任务表多一个 blocked。
+# 表与允许取值的对应只在这里定义一次，建表、迁移与 check 都引用它。
+MODEL_STATUSES = ("pending", "repairing", "queued")
+TASK_STATUSES = ("pending", "repairing", "queued", "blocked")
+STATUSES_BY_TABLE = {
+    "geometry_state": MODEL_STATUSES,
+    "mesh_task": TASK_STATUSES,
+    "cfd_task": TASK_STATUSES,
+    "datcom_task": TASK_STATUSES,
+}
+# 自动流程停手时写得下的那个词：`record_review` 判 "预算耗尽仍被拒" 时用。
+BLOCKED_STATUS = "blocked"
 # "谁在跑"不再单独设状态词：claimed_at 非空 = 已被某个进程领走。
 CLAIMED_COLUMNS = ("claimed_at", "run_id")
 
@@ -209,7 +220,7 @@ MESH_TASK_TABLE = "mesh_task"
 # `repair_mesh_migration`）。这里刻意不再提供"迁移写哪个状态"的配置项：旧网格是按旧
 # 规则（固定 0.07 mm / 12 层）画的几何级产物，一份网格服务多个工况，从来没按工况
 # 验证过，所以它只能是 `pending`（待按工况重画），不可能是 `queued`（审核通过）。
-# 旧路径也不复制进新表——留着就会被下游当交付物（队列指针、求解、gc 都只看
+# 旧路径也不复制进新表——留着就会被下游当交付物（求解、gc 都只看
 # `status='queued' AND mesh_path IS NOT NULL`），只作为历史证据留在
 # `data_lib/runs/high/fluent_meshing/<几何级 run_id>/` 下。
 
@@ -247,8 +258,14 @@ GOLDEN_CONDITION_ID = "cc9633c86a360"
 # =============================================================================
 # 2. 表结构与索引（单一库、12 张表；改字段必须同时升 SCHEMA_VERSION）
 # =============================================================================
-# 三态 CHECK 的正文只在这里拼一次：schema 与 2→3 迁移都用它，避免两处写法漂移。
-STATUS_ENUM_SQL = ", ".join(f"'{status}'" for status in TASK_STATUSES)
+# CHECK 正文只在这里拼一次：建表与迁移引用常量，避免多处手写漂移。
+# 建模表用三态（`MODEL_STATUSES`），三张任务表用四态（`TASK_STATUSES`）。
+# `LEGACY_THREE_STATUS_ENUM_SQL` 只服务 2→3 迁移：那一步的历史语义就是三态，
+# 迁移函数不能跟着当前词表走，否则重放旧库时会建出"未来版本"的表。
+LEGACY_THREE_STATUS_ENUM_SQL = ", ".join(
+    f"'{status}'" for status in ("pending", "repairing", "queued"))
+MODEL_STATUS_ENUM_SQL = ", ".join(f"'{status}'" for status in MODEL_STATUSES)
+TASK_STATUS_ENUM_SQL = ", ".join(f"'{status}'" for status in TASK_STATUSES)
 
 SCHEMA_SQL = f"""
 CREATE TABLE IF NOT EXISTS meta (
@@ -286,7 +303,7 @@ CREATE TABLE IF NOT EXISTS geometry (
 -- 网格不是：它按 (geometry_id, condition_id) 放在 mesh_task 里，见下面的表。
 CREATE TABLE IF NOT EXISTS geometry_state (
   geometry_id  TEXT PRIMARY KEY REFERENCES geometry(geometry_id),
-  model_status TEXT NOT NULL DEFAULT 'pending' CHECK (model_status IN ({STATUS_ENUM_SQL})),
+  model_status TEXT NOT NULL DEFAULT 'pending' CHECK (model_status IN ({MODEL_STATUS_ENUM_SQL})),
   model_path   TEXT, cloud_path TEXT,
   model_run_id TEXT, cloud_run_id TEXT,
   -- claimed_at 非空 = 这条建模任务已被某个进程领走；结束时清空。
@@ -312,7 +329,7 @@ CREATE TABLE IF NOT EXISTS condition (
 CREATE TABLE IF NOT EXISTS mesh_task (
   geometry_id      TEXT NOT NULL REFERENCES geometry(geometry_id),
   condition_id     TEXT NOT NULL REFERENCES condition(condition_id),
-  status           TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ({STATUS_ENUM_SQL})),
+  status           TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ({TASK_STATUS_ENUM_SQL})),
   run_id           TEXT, mesh_path TEXT,
   -- 本次网格用的边界层设计值（跑之前算好写进来，review 按同一套公式复核）
   first_height_mm  REAL, n_layers INTEGER, growth_rate REAL,
@@ -329,7 +346,7 @@ CREATE TABLE IF NOT EXISTS mesh_task (
 CREATE TABLE IF NOT EXISTS cfd_task (
   geometry_id  TEXT NOT NULL REFERENCES geometry(geometry_id),
   condition_id TEXT NOT NULL REFERENCES condition(condition_id),
-  status       TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ({STATUS_ENUM_SQL})),
+  status       TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ({TASK_STATUS_ENUM_SQL})),
   attempts     INTEGER NOT NULL DEFAULT 0,
   CL REAL, CD REAL, CM REAL,
   converged    INTEGER,              -- 0/1，求解阶段填
@@ -347,7 +364,7 @@ CREATE TABLE IF NOT EXISTS cfd_task (
 CREATE TABLE IF NOT EXISTS datcom_task (
   geometry_id  TEXT NOT NULL REFERENCES geometry(geometry_id),
   condition_id TEXT NOT NULL REFERENCES condition(condition_id),
-  status       TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ({STATUS_ENUM_SQL})),
+  status       TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ({TASK_STATUS_ENUM_SQL})),
   attempts     INTEGER NOT NULL DEFAULT 0,
   CL REAL, CD REAL, CM REAL,
   run_id       TEXT, result_dir TEXT, log_path TEXT,
@@ -482,7 +499,7 @@ def _migrate_2_to_3(conn: sqlite3.Connection) -> None:
     没有"迁移即通过"这种可能），而且
     **`mesh_path` / `mesh_run_id` 一律写 NULL**：那份网格是按旧规则（固定 0.07 mm /
     12 层）画的几何级产物，一份网格服务多个工况，从来没按工况验证过。留着路径就会被
-    下游当交付物（队列指针、求解、gc 都只看 `status='queued' AND mesh_path IS NOT NULL`），
+    下游当交付物（求解、gc 都只看 `status='queued' AND mesh_path IS NOT NULL`），
     所以旧路径只作为历史证据留在 `runs/high/fluent_meshing/<旧 run_id>/` 下，不进新表。
     这几列从此废弃：几何级只剩建模与点云，网格一律按工况重画。
 
@@ -503,7 +520,7 @@ def _migrate_2_to_3(conn: sqlite3.Connection) -> None:
             CREATE TABLE geometry_state_v3 (
               geometry_id  TEXT PRIMARY KEY REFERENCES geometry(geometry_id),
               model_status TEXT NOT NULL DEFAULT 'pending'
-                           CHECK (model_status IN ({STATUS_ENUM_SQL})),
+                           CHECK (model_status IN ({LEGACY_THREE_STATUS_ENUM_SQL})),
               model_path   TEXT, cloud_path TEXT,
               model_run_id TEXT, cloud_run_id TEXT,
               claimed_at   TEXT,
@@ -530,7 +547,7 @@ def _migrate_2_to_3(conn: sqlite3.Connection) -> None:
                   geometry_id  TEXT NOT NULL REFERENCES geometry(geometry_id),
                   condition_id TEXT NOT NULL REFERENCES condition(condition_id),
                   status       TEXT NOT NULL DEFAULT 'pending'
-                               CHECK (status IN ({STATUS_ENUM_SQL})),
+                               CHECK (status IN ({LEGACY_THREE_STATUS_ENUM_SQL})),
                   attempts     INTEGER NOT NULL DEFAULT 0,
                   CL REAL, CD REAL, CM REAL, {extra_column}
                   run_id       TEXT, result_dir TEXT, log_path TEXT,
@@ -557,7 +574,7 @@ def _migrate_2_to_3(conn: sqlite3.Connection) -> None:
               geometry_id      TEXT NOT NULL REFERENCES geometry(geometry_id),
               condition_id     TEXT NOT NULL REFERENCES condition(condition_id),
               status           TEXT NOT NULL DEFAULT 'pending'
-                               CHECK (status IN ({STATUS_ENUM_SQL})),
+                               CHECK (status IN ({LEGACY_THREE_STATUS_ENUM_SQL})),
               run_id           TEXT, mesh_path TEXT,
               first_height_mm  REAL, n_layers INTEGER, growth_rate REAL,
               y_plus_target    REAL, re REAL, cf REAL, u_tau REAL, delta_m REAL,
@@ -606,7 +623,7 @@ def _migrate_2_to_3(conn: sqlite3.Connection) -> None:
     for table, column in (("geometry_state", "model_status"), ("cfd_task", "status"),
                           ("datcom_task", "status"), ("mesh_task", "status")):
         stale = conn.execute(f"SELECT COUNT(*) FROM {table}"
-                             f" WHERE {column} NOT IN ({STATUS_ENUM_SQL})").fetchone()[0]
+                             f" WHERE {column} NOT IN ({LEGACY_THREE_STATUS_ENUM_SQL})").fetchone()[0]
         if stale:
             raise SystemExit(f"迁移 2→3 后 {table}.{column} 仍有 {stale} 行不是三态词")
     conn.commit()
@@ -640,7 +657,7 @@ def _mesh_reset_sql() -> str:
     """把"旧的几何级网格被当成按工况过审"的行改回 `pending`，并清掉旧路径/运行号。
 
     判据见 `MESH_MIGRATION_CONDITION`。清 `run_id` / `mesh_path` 是必须的：这两列非空
-    就会被队列指针 / 求解 / gc 当成有效产物。旧网格本身留在
+    就会被求解 / gc 当成有效产物。旧网格本身留在
     `runs/high/fluent_meshing/<旧 run_id>/` 下作为历史证据，不进新表。
     """
     return (
@@ -687,8 +704,6 @@ def _migrate_3_to_4(conn: sqlite3.Connection) -> None:
        工况验证过的网格。`repair_mesh_migration` 按 `MESH_MIGRATION_CONDITION` 把它们
        改成 `pending` 并清空路径——它要写 `repair_started_at`，所以必须在上一步之后。
 
-    队列目录由 `cmd_init` 在迁移循环结束后统一重写（`export_queue`），不在这里做：
-    迁移函数只碰库，不碰文件。
     """
     conn.commit()
     ensure_repair_started_column(conn)
@@ -730,10 +745,96 @@ def repair_mesh_migration(conn: sqlite3.Connection,
     return {"reset": [dict(row) for row in rows], "released_claims": released}
 
 
+def _migrate_4_to_5(conn: sqlite3.Connection) -> None:
+    """4→5：三张任务表的状态词加 `blocked`（未完成，等人工处理）。
+
+    只重建 `mesh_task` / `cfd_task` / `datcom_task`：SQLite 改不了 CHECK，只能
+    "建新表 → 拷数据 → 删旧表 → 改名"。`geometry_state` 不重建——建模保持三态
+    （`MODEL_STATUSES`），只有按工况的三张任务表需要新词。
+
+    没有数据要改写：`blocked` 由 `record_review` 在"自修预算耗尽仍被拒"时写入，迁移
+    只换约束、不动任何现有取值。迁移前后逐表核对行数，拷完再确认没有行落在词表之外；
+    任何一步不符即回滚并报错。
+    """
+    rebuilt = ("mesh_task", "cfd_task", "datcom_task")
+    before = {name: _row_count(conn, name) for name in rebuilt}
+    conn.commit()
+    # 重建期间不查外键：临时表名会让 `review` / `geometry` 的引用短暂悬空。
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute(f"""
+            CREATE TABLE mesh_task_v5 (
+              geometry_id      TEXT NOT NULL REFERENCES geometry(geometry_id),
+              condition_id     TEXT NOT NULL REFERENCES condition(condition_id),
+              status           TEXT NOT NULL DEFAULT 'pending'
+                               CHECK (status IN ({TASK_STATUS_ENUM_SQL})),
+              run_id           TEXT, mesh_path TEXT,
+              first_height_mm  REAL, n_layers INTEGER, growth_rate REAL,
+              y_plus_target    REAL, re REAL, cf REAL, u_tau REAL, delta_m REAL,
+              attempts         INTEGER NOT NULL DEFAULT 0,
+              claimed_at       TEXT,
+              repair_started_at TEXT,
+              review_id        TEXT REFERENCES review(review_id),
+              created_at       TEXT NOT NULL, updated_at TEXT NOT NULL,
+              PRIMARY KEY (geometry_id, condition_id)
+            )
+        """)
+        for table, extra_column in (("cfd_task", "converged INTEGER, residual REAL,"),
+                                    ("datcom_task", "")):
+            conn.execute(f"""
+                CREATE TABLE {table}_v5 (
+                  geometry_id  TEXT NOT NULL REFERENCES geometry(geometry_id),
+                  condition_id TEXT NOT NULL REFERENCES condition(condition_id),
+                  status       TEXT NOT NULL DEFAULT 'pending'
+                               CHECK (status IN ({TASK_STATUS_ENUM_SQL})),
+                  attempts     INTEGER NOT NULL DEFAULT 0,
+                  CL REAL, CD REAL, CM REAL, {extra_column}
+                  run_id       TEXT, result_dir TEXT, log_path TEXT,
+                  claimed_at   TEXT,
+                  repair_started_at TEXT,
+                  review_id    TEXT REFERENCES review(review_id),
+                  origin       TEXT NOT NULL DEFAULT 'human'
+                               CHECK (origin IN ('human','active_learning')),
+                  round_id     TEXT REFERENCES training_round(round_id),
+                  created_at   TEXT NOT NULL, updated_at TEXT NOT NULL,
+                  PRIMARY KEY (geometry_id, condition_id)
+                )
+            """)
+        # 按列名逐列拷，不用 `SELECT *`：v4 的 `repair_started_at` 是后来 ALTER 加的，
+        # 列顺序与新表不同，按位置拷会把时间戳写进别的列。
+        for table in rebuilt:
+            columns = [row["name"] for row in conn.execute(f"PRAGMA table_info({table})")]
+            names = ", ".join(columns)
+            conn.execute(f"INSERT INTO {table}_v5({names}) SELECT {names} FROM {table}")
+        for table in rebuilt:
+            conn.execute(f"DROP TABLE {table}")
+            conn.execute(f"ALTER TABLE {table}_v5 RENAME TO {table}")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+
+    after = {name: _row_count(conn, name) for name in rebuilt}
+    lost = {name: f"{before[name]} → {after[name]}"
+            for name in before if before[name] != after[name]}
+    if lost:
+        raise SystemExit(f"迁移 4→5 前后行数不一致：{lost}")
+    for table in rebuilt:
+        stale = conn.execute(
+            f"SELECT COUNT(*) FROM {table} WHERE status NOT IN ({TASK_STATUS_ENUM_SQL})"
+        ).fetchone()[0]
+        if stale:
+            raise SystemExit(f"迁移 4→5 后 {table}.status 仍有 {stale} 行不是四态词")
+    conn.commit()
+
+
 SCHEMA_MIGRATIONS = {
     "1": _migrate_1_to_2,
     "2": _migrate_2_to_3,
     "3": _migrate_3_to_4,
+    "4": _migrate_4_to_5,
 }
 # 每一步迁移把库补到哪一版：`cmd_init` 跑完 `SCHEMA_MIGRATIONS[旧版]` 后写这个值。
 # 它必须与 `SCHEMA_MIGRATIONS` 的键一一对上（`check` 会校验），否则链条会断在半路。
@@ -741,6 +842,7 @@ SCHEMA_MIGRATION_TARGETS = {
     "1": "2",
     "2": "3",
     "3": "4",
+    "4": "5",
 }
 
 
@@ -1122,13 +1224,6 @@ def cmd_init(args) -> int:
                     "SELECT value FROM meta WHERE key='schema_version'").fetchone()
                 current = current["value"] if current else None
         create_schema(conn)
-        # 走过迁移才重写队列目录：它是数据库的只读视图，3→4 的网格修正确实会让某些
-        # 指针不该存在了。新建库（没有任何迁移）不重写——那会把目录整片清空，
-        # 而空库本来就没有"该有的指针"可言。
-        queue_rewrites: list[tuple[str, list[str]]] = []
-        if migrated_from is not None:
-            for queue in sorted(set(QUEUE_FOR_REVIEW_KIND.values())):
-                queue_rewrites.append((queue, export_queue(conn, queue)))
         after = table_names(conn)
     finally:
         conn.close()
@@ -1140,9 +1235,6 @@ def cmd_init(args) -> int:
         for table, columns in RETIRED_COLUMNS.items():
             print(f"废弃列（{table}）：{', '.join(columns)}"
                   "（旧值只留在 runs/ 下作历史证据，不进 mesh_task）")
-    for queue, written in queue_rewrites:
-        print(f"队列指针已按库重写：{queue} → {len(written)} 个"
-              f"（{workspace_rel(queue_directory(queue))}）")
     print(f"schema_version = {SCHEMA_VERSION}；journal_mode = {JOURNAL_MODE}")
     if existed:
         added = sorted(after - before)
@@ -1308,19 +1400,24 @@ def cmd_check(args) -> int:
                    f"仍存在 {leftover}（先跑 python scripts/db.py init 执行 2→3 迁移）"
                    if leftover else "moved to mesh_task")
 
-        # 状态词的 CHECK 必须真的是三态：真库里不该有旧词
+        # 状态词必须落在各自词表内：建模三态、三张任务表四态（多 blocked）。真库里
+        # 出现表外取值说明迁移没跑或有人绕过 db.py 直接写库。
         stale = {}
         for table, column in (("geometry_state", "model_status"), ("mesh_task", "status"),
                               ("cfd_task", "status"), ("datcom_task", "status")):
             if table not in tables:
                 continue
+            allowed = STATUSES_BY_TABLE[table]
+            placeholders = ", ".join(f"'{status}'" for status in allowed)
             count = int(conn.execute(
-                f"SELECT COUNT(*) FROM {table} WHERE {column} NOT IN ({STATUS_ENUM_SQL})"
+                f"SELECT COUNT(*) FROM {table} WHERE {column} NOT IN ({placeholders})"
             ).fetchone()[0])
             if count:
                 stale[table] = count
-        record("状态词只剩三态", not stale,
-               f"旧词残留 {stale}" if stale else " / ".join(TASK_STATUSES))
+        record("状态词都在各自词表内", not stale,
+               f"表外取值 {stale}" if stale
+               else "建模 " + " / ".join(MODEL_STATUSES)
+                    + "；任务 " + " / ".join(TASK_STATUSES))
 
         # 修理计时列：四张任务表都必须有，否则修理超时没有可靠的起点
         missing_started = [name for name in REPAIR_STARTED_TABLES
@@ -1342,29 +1439,6 @@ def cmd_check(args) -> int:
                if (orphan_steps or bad_targets)
                else " → ".join(f"{k}→{v}" for k, v in sorted(SCHEMA_MIGRATION_TARGETS.items())))
 
-        # 队列目录是数据库的只读视图，只能由 `export_queue` 写。库里"不该有指针"的行
-        # 一变，目录里就必须跟着消失；这里逐目录比对文件名，把残留的指针抓出来。
-        for queue in sorted(set(QUEUE_FOR_REVIEW_KIND.values())):
-            directory = queue_directory(queue)
-            if not directory.is_dir():
-                record(f"队列 {queue} 与库一致", True, "目录不存在（库为空）")
-                continue
-            _kind, entries = queue_entries(conn, queue)
-            expected_names = {entry["name"] for entry in entries if "name" in entry}
-            actual_names = {item.name for item in directory.glob("*.json")}
-            stale_names = sorted(actual_names - expected_names)
-            missing_names = sorted(expected_names - actual_names)
-            detail = []
-            if stale_names:
-                detail.append(f"多出 {len(stale_names)} 个（{', '.join(stale_names[:3])}"
-                              f"{'…' if len(stale_names) > 3 else ''}）")
-            if missing_names:
-                detail.append(f"缺 {len(missing_names)} 个（{', '.join(missing_names[:3])}"
-                              f"{'…' if len(missing_names) > 3 else ''}）")
-            record(f"队列 {queue} 与库一致", not stale_names and not missing_names,
-                   "；".join(detail) + "，跑 python scripts/db.py export --format queue "
-                   f"--queue {queue}" if detail else f"{len(expected_names)} 个指针")
-
         # repairing 行没有修理起点 = 迁移遗留（历史证据），不该被算成"正在修"：
         # 它们既不参与超时上报，也不该被误当成当前故障。这里只统计，不拦。
         if not missing_started:
@@ -1383,7 +1457,7 @@ def cmd_check(args) -> int:
                    if no_start else "全部有起点")
 
         # 迁移修正的结果：不许再有"没按工况算过边界层、却带着几何级网格"的行。
-        # 这种行会被队列指针 / 求解 / gc 当成已交付的网格。判据与
+        # 这种行会被求解 / gc 当成已交付的网格。判据与
         # `repair_mesh_migration` 相同（含领取中的行——领取中的旧网格同样是缺陷，
         # 只是修它要显式 `--release-claim`）。
         if "mesh_task" in tables and REPAIR_STARTED_COLUMN in {
@@ -1570,7 +1644,7 @@ def cmd_check(args) -> int:
             (identity["geometry_id"], condition_id, "bogus", now, now),
             "非法任务状态",
         )
-        record("任务状态只能取三态", ok, detail)
+        record("任务状态只能取词表内的值", ok, detail)
 
         # 已删除的旧词必须真被 CHECK 挡住，而不只是文档里删掉
         old_words = ("running", "reviewing", "rejected", "passed", "cancelled")
@@ -2467,7 +2541,7 @@ def mark_task(
 ) -> None:
     """把一条任务/几何阶段推到指定状态，并清掉领取标记（除非 `keep_claim`）。
 
-    状态词表由 CHECK 兜底，这里只挡拼写错误。三态的含义是"排队位置"，不是"进程
+    状态词表由 CHECK 兜底，这里只挡拼写错误。状态词的含义是"排队位置"，不是"进程
     在不在跑"：所以 `pending` 既可以是新建待跑，也可以是脚本跑完等审核。
     `claimed_at` 的清理与状态推进写在同一事务里——否则会留下"状态已变、还挂着领取
     标记"的行，watch 的僵死回收会把它误判成进程崩了。
@@ -2485,6 +2559,9 @@ def mark_task(
     if status not in TASK_STATUSES:
         raise WriteError(f"未知状态：{status}（只能是 {TASK_STATUSES}）")
     table, field = run["table"], run["field"]
+    allowed = STATUSES_BY_TABLE.get(table, TASK_STATUSES)
+    if status not in allowed:
+        raise WriteError(f"{table} 不接受状态 {status!r}（只能是 {allowed}）")
     columns = _task_columns(conn, table)
     stamp = utc_sql()
     claim_sql = "" if keep_claim else ", claimed_at=NULL"
@@ -3137,14 +3214,6 @@ def cmd_export(args) -> int:
                   f"（{view['counts']['geometry']} 个几何，"
                   f"{len(view['openReports'])} 条未解决上报）")
             return 0
-        if args.format == "queue":
-            if not args.queue:
-                raise SystemExit("--format queue 需要 --queue（scdoc_for_fluent / meshing_for_solution）")
-            written = export_queue(conn, args.queue, prune=not args.no_prune)
-            print(f"已写出 {len(written)} 个队列指针 → {workspace_rel(queue_directory(args.queue))}")
-            for item in written:
-                print(f"  {item}")
-            return 0
         if args.format == "cases-csv":
             rows = _export_cases_rows(conn, args.source, args.status)
             out = Path(args.out)
@@ -3281,7 +3350,7 @@ def cmd_control(args) -> int:
 
 
 # =============================================================================
-# 13. 审核入库与队列指针（唯一入库闸门）
+# 13. 审核入库（唯一入库闸门）
 # =============================================================================
 def file_fingerprint(path: Path) -> dict:
     """`{rel_path, size, sha256}`；库内与指针文件里一律存工作区相对路径。"""
@@ -3375,9 +3444,10 @@ def record_review(conn: sqlite3.Connection, payload: dict) -> dict:
     时写入；`verdict='rejected'` 把任务置 `repairing`，交给子智能体修。
     连续 `SELF_REPAIR_BUDGET + 1` 次不过就写一条 `open` 上报单并停手。
 
-    状态映射（三态）：`passed → queued`（审核通过、可被下一流程领取）、
-    `rejected → repairing`（审核不通过、修理中）。领取标记在两条分支里都清掉：
-    审核结束时进程已经退出了。
+    状态映射：`passed → queued`（已完成，可被下一流程取用）、
+    `rejected → repairing`（审核不通过、修理中）；若被拒且自修预算已耗尽，三张任务表
+    改落 `blocked`（未完成，等人工），建模表仍停在 `repairing`。领取标记在两条分支里
+    都清掉：审核结束时进程已经退出了。
     """
     kind = payload.get("kind")
     verdict = payload.get("verdict")
@@ -3413,7 +3483,12 @@ def record_review(conn: sqlite3.Connection, payload: dict) -> dict:
                            f"{kind}{run_id}{verdict}{created}")
     rejections = _rejections_since_last_pass(conn, kind, geometry_id, condition_id)
     attempts = rejections + (1 if verdict == "rejected" else 0)
+    # 审核结论 → 排队位置：通过即"已完成"（queued），不通过即"修理中"（repairing）。
+    # 自修预算耗尽后仍被拒 = 自动流程修不了：三张任务表落到 blocked（未完成）等人工；
+    # 建模表 geometry_state 只有三态，仍然停在 repairing，靠上报单提请人工处理。
     target_status = "queued" if verdict == "passed" else "repairing"
+    if verdict == "rejected" and attempts > SELF_REPAIR_BUDGET and kind != "model":
+        target_status = BLOCKED_STATUS
 
     artifact = payload.get("artifact") or {}
     rel_path = artifact.get("rel_path")
@@ -3445,7 +3520,6 @@ def record_review(conn: sqlite3.Connection, payload: dict) -> dict:
 
     stamp = utc_sql()
     report_id = None
-    queue_files: list[str] = []
     # 审核结论也要维护修理计时：置 repairing 的那一支记下此刻，通过的那一支清空。
     # 与 `mark_task` 同一口径——`repair_started_at` 只表示"当前这段修理从何时开始"。
     repair_value = stamp if target_status == "repairing" else None
@@ -3518,130 +3592,27 @@ def record_review(conn: sqlite3.Connection, payload: dict) -> dict:
         ).fetchone()
         if already is None:
             failed = [str(c.get("name")) for c in blocking_failed][:5]
+            give_up_note = ("，任务已置 blocked（未完成）等人工处理"
+                            if target_status == BLOCKED_STATUS else "")
             report_id = record_report(
                 conn, stage=stage_for_path, geometry_id=geometry_id, run_id=run_id,
                 attempts=attempts, condition_id=condition_id,
-                last_error="自修重跑 {} 次仍不过：{}".format(SELF_REPAIR_BUDGET, "; ".join(failed)),
+                last_error="自修重跑 {} 次仍不过：{}{}".format(
+                    SELF_REPAIR_BUDGET, "; ".join(failed), give_up_note),
                 review_json=json.dumps(checks, ensure_ascii=False),
             )
 
     conn.commit()
 
-    # 通过的模型/网格进入队列视图（指针文件，可随时重建）
-    queue = QUEUE_FOR_REVIEW_KIND.get(kind)
-    if verdict == "passed" and queue:
-        queue_files = export_queue(conn, queue)
-
     return {
         "review_id": review_id,
         "verdict": verdict,
+        "status": target_status,
         "attempts": attempts,
         "report_id": report_id,
-        "queue_files": queue_files,
     }
 
 
-def queue_directory(queue: str) -> Path:
-    if queue not in QUEUE_FOR_REVIEW_KIND.values():
-        raise WriteError(f"队列只能是 {sorted(set(QUEUE_FOR_REVIEW_KIND.values()))}，收到 {queue!r}")
-    workspace = load_workspace()
-    configured = (workspace.get("queues") or {}).get(queue)
-    relative = configured or f"data_lib/queues/{queue}"
-    return (WORKSPACE_ROOT / relative).resolve()
-
-
-def _queue_status_query(queue: str) -> tuple[str, str]:
-    """`(kind, SQL)`：队列对应的审核种类与"该有指针"的行。
-
-    网格队列按 `(几何, 工况)` 一行，**只认 `status='queued'` 且有 `mesh_path`**——这就
-    是"审核通过且产物已定位"的定义。迁移遗留的旧网格行在 `repair_mesh_migration` 之后
-    是 `pending` 且 `mesh_path IS NULL`，所以天然进不了这个视图。
-    """
-    if queue == "scdoc_for_fluent":
-        # 建模是几何级的，没有工况列；补一个 NULL 让两条队列的返回列一致。
-        return "model", (
-            "SELECT geometry_id, NULL AS condition_id, model_path AS path,"
-            "       model_run_id AS run_id FROM geometry_state"
-            " WHERE model_status='queued' AND model_run_id IS NOT NULL"
-            "   AND model_path IS NOT NULL ORDER BY geometry_id")
-    return "mesh", (
-        "SELECT geometry_id, condition_id, mesh_path AS path, run_id FROM mesh_task"
-        " WHERE status='queued' AND run_id IS NOT NULL AND mesh_path IS NOT NULL"
-        " ORDER BY geometry_id, condition_id")
-
-
-def queue_entries(conn: sqlite3.Connection, queue: str) -> tuple[str, list[dict]]:
-    """算出队列目录**应该**有哪些指针文件，以及每条被跳过的原因（不写盘、不算哈希）。
-
-    返回值 `(kind, entries)`，每条 entry 含 `name` / `pointer` 以外的行字段与 `path`。
-    跳过规则（指向不存在的文件比没有指针更坏）：
-      * 产物已不在磁盘上；
-      * 库里没有对应的 `verdict='passed'` 审核记录。
-
-    文件名默认 `<run_id>.json`。2→3 迁移遗留的行曾共享同一个几何级 `run_id`，直接拼
-    会互相覆盖，所以撞名时补上 `condition_id`——修复后这种行已不存在，逻辑保留是为了
-    对老库仍然安全。
-    """
-    kind, sql = _queue_status_query(queue)
-    entries: list[dict] = []
-    taken: set[str] = set()
-    for row in conn.execute(sql).fetchall():
-        artifact_path = (WORKSPACE_ROOT / row["path"]).resolve()
-        if not artifact_path.exists():
-            entries.append({"row": row, "skip": f"产物已不在磁盘上（{row['path']}）"})
-            continue
-        review = conn.execute(
-            "SELECT review_id, created_at FROM review WHERE kind=? AND run_id=?"
-            " AND verdict='passed' ORDER BY created_at DESC LIMIT 1",
-            (kind, row["run_id"]),
-        ).fetchone()
-        if review is None:
-            entries.append({"row": row, "skip": "库里没有对应的通过记录"})
-            continue
-        name = f"{row['run_id']}.json"
-        if name in taken:
-            name = f"{row['run_id']}__{row['condition_id']}.json"
-        taken.add(name)
-        entries.append({"row": row, "review": review, "artifact": artifact_path, "name": name})
-    return kind, entries
-
-
-def export_queue(conn: sqlite3.Connection, queue: str, *, prune: bool = True) -> list[str]:
-    """把队列目录重写成数据库的只读视图：一个已通过审核的产物一个指针 JSON。
-
-    下游领任务只看数据库；这个目录整目录删掉也能重建。该有哪些指针由 `queue_entries`
-    决定（产物缺失或没有通过记录的行跳过），库一变就必须重写，否则目录会残留指向
-    未验证产物的指针。
-    """
-    _kind, entries = queue_entries(conn, queue)
-    directory = queue_directory(queue)
-    directory.mkdir(parents=True, exist_ok=True)
-    written: list[str] = []
-    expected: set[str] = set()
-    for entry in entries:
-        row = entry["row"]
-        if "skip" in entry:
-            print(f"跳过 {row['run_id']}：{entry['skip']}", file=sys.stderr)
-            continue
-        pointer = {
-            "schemaVersion": QUEUE_POINTER_SCHEMA_VERSION,
-            "queue": queue,
-            "run_id": row["run_id"],
-            "geometry_id": row["geometry_id"],
-            "condition_id": row["condition_id"] or SHARED_CONDITION_ID,
-            "artifact": file_fingerprint(entry["artifact"]),
-            "review_id": entry["review"]["review_id"],
-            "approved_at": entry["review"]["created_at"],
-        }
-        target = directory / entry["name"]
-        target.write_text(json.dumps(pointer, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        written.append(workspace_rel(target))
-        expected.add(target.name)
-    if prune:
-        for stale in directory.glob("*.json"):
-            if stale.name not in expected:
-                stale.unlink()
-    return written
 
 
 # =============================================================================
@@ -3650,9 +3621,10 @@ def export_queue(conn: sqlite3.Connection, queue: str, *, prune: bool = True) ->
 def refresh_deletable(conn: sqlite3.Connection) -> list[str]:
     """自动判定 `deletable`：该几何至少有一行 `cfd_task`，且所有 `cfd_task` 都已审核通过。
 
-    "审核通过"在三态里是 `queued`（`passed` 这个词已从任务表里删除；`review.verdict`
-    仍是 `passed/rejected`，那是审核结论，不是排队状态）。网格同理：该几何的每一行
-    `mesh_task` 都必须是 `queued`。
+    "审核通过"在状态词表里是 `queued`（= 已完成；`passed` 这个词已从任务表里删除；
+    `review.verdict` 仍是 `passed/rejected`，那是审核结论，不是排队状态）。`blocked`
+    （未完成）与 `repairing` 都不算通过。网格同理：该几何的每一行 `mesh_task` 都必须
+    是 `queued`。
 
     人工可以把某一行的 `deletable` 强制置 1（`UPDATE`），这里只负责把自动判定的
     结果写回，不会把人工置的 1 改回 0——只升不降，否则人工决定会被自动规则覆盖。
@@ -3944,11 +3916,6 @@ def cmd_repair_mesh_migration(args) -> int:
                   f"上报 {row['report_id']}")
         if args.release_claim and not released:
             print("没有挂着 claimed_at 的旧网格行可放弃。")
-        # 队列目录是库的只读视图，库一变就必须重写，否则里面还留着指向未验证网格的指针
-        for queue in sorted(set(QUEUE_FOR_REVIEW_KIND.values())):
-            written = export_queue(conn, queue)
-            print(f"已按库重写 {queue}：{len(written)} 个指针"
-                  f"（{workspace_rel(queue_directory(queue))}）")
         return 0
     finally:
         conn.close()
@@ -3996,13 +3963,9 @@ def build_parser() -> argparse.ArgumentParser:
     importer.set_defaults(func=cmd_import)
 
     exporter = subparsers.add_parser("export", help="从库导出只读视图")
-    exporter.add_argument("--format", required=True, choices=["cases-csv", "queue", "index"],
-                          help="cases-csv = DATCOM 批量入口表；queue = 队列目录指针文件；"
+    exporter.add_argument("--format", required=True, choices=["cases-csv", "index"],
+                          help="cases-csv = DATCOM 批量入口表；"
                                "index = data_lib/index.json 只读索引")
-    exporter.add_argument("--queue", choices=sorted(set(QUEUE_FOR_REVIEW_KIND.values())),
-                          help="--format queue 时要写哪个队列目录")
-    exporter.add_argument("--no-prune", action="store_true",
-                          help="不删除队列目录里已经不该存在的指针文件")
     exporter.add_argument("--source", default="datcom", choices=["datcom", "cfd"],
                           help="cases-csv 的来源任务表（默认 datcom）")
     exporter.add_argument("--status", default="all",
@@ -4072,8 +4035,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="修 2→3 迁移留下的『一份几何级旧网格 = 四个工况都审核通过』。"
                     "判据：first_height_mm IS NULL 且 run_id 是几何级（中段 shared）。"
                     "置 pending 并清空 run_id / mesh_path / repair_started_at；"
-                    "旧网格文件留在 runs/high/fluent_meshing/<旧 run_id>/ 作历史证据。"
-                    "跑完自动按库重写两个队列目录。")
+                    "旧网格文件留在 runs/high/fluent_meshing/<旧 run_id>/ 作历史证据。")
     fix_mesh.add_argument("--release-claim", action="store_true",
                           help="连『还挂着 claimed_at』的旧网格行一起清（同时注销 task_process）")
     fix_mesh.add_argument("--run-id", action="append", default=[],

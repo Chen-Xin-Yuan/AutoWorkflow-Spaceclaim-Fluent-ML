@@ -3,7 +3,7 @@
 
 第一版刻意做小、做诚实：
 
-- 样本 = `cfd_task.status='queued'` 的行（三态里 `queued` = 审核通过；**只用高保真**，
+- 样本 = `cfd_task.status='queued'` 的行（词表里 `queued` = 已完成/审核通过；**只用高保真**，
   DATCOM 留作后续多保真升级）。
 - 模型 = **最近邻代理**：把 16 个几何参数 + 3 个工况参数归一化后，按最近的 k 个样本
   取加权平均。它没有可训练的权重，所以 `model_path` 记的是本轮快照而不是权重文件。
@@ -19,7 +19,7 @@
 -------------------------------------------------------------------------------
 输入
     数据库      命令行 `--database` > 环境变量 `MISSILE_DB` > `workspace.json`（与 db.py 共用）。
-    样本        `cfd_task` 里 `status='queued'`（审核通过）且 `CL/CD/CM` 齐全的行。
+    样本        `cfd_task` 里 `status='queued'`（已完成/审核通过）且 `CL/CD/CM` 齐全的行。
 输出
     `training_round` 一行（`round_id` / `data_version` / `metrics_json` / `proposed_rows`）
     `data_lib/runtime/training/<round_id>/report.json`（本轮明细，可复现）
@@ -60,10 +60,10 @@ CANDIDATE_ALTITUDE = (0.0, 5000.0, 10000.0)
 COEFFICIENTS = ("CL", "CD", "CM")
 
 
-# 样本状态：三态里"审核通过、可被下一流程使用"就是 `queued`（旧 `passed` 已删除）。
+# 样本状态："审核通过、可被下一流程使用"在词表里就是 `queued`（= 已完成；旧 `passed` 已删除）。
 # 训练只吃已通过审核的高保真样本，所以这里必须与 `db.TASK_STATUSES` 对齐。
 SAMPLE_STATUS = "queued"
-assert SAMPLE_STATUS in db.TASK_STATUSES, "SAMPLE_STATUS 必须是三态之一"
+assert SAMPLE_STATUS in db.TASK_STATUSES, "SAMPLE_STATUS 必须是状态词表之一"
 
 # =============================================================================
 # 2. 样本与归一化

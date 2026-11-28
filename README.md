@@ -168,13 +168,13 @@ python scripts\db.py identify --geometry-file D:\tmp\geom.json --condition-file 
 python scripts\db.py init                 # 建表（幂等；库文件不存在时会新建）
 python scripts\db.py import --table low   # 导入低保真表 → datcom_task
 python scripts\db.py import --table high  # 导入高保真表 → cfd_task
-python scripts\db.py check                # 48 项自检，全过才说明库是健康的
+python scripts\db.py check                # 46 项自检，全过才说明库是健康的
 ```
 
-- `init` 会建 12 张表、6 个索引，并写入 `schema_version`（当前 4）。**幂等**，可重复执行；旧版本数据库会沿登记的迁移链逐版升级，缺少任一环节即拒绝修改结构。
+- `init` 会建 12 张表、6 个索引，并写入 `schema_version`（当前 5）。**幂等**，可重复执行；旧版本数据库会沿登记的迁移链逐版升级，缺少任一环节即拒绝修改结构。
 - `import` 是**追加型 + 幂等**：再导一次同样的表，结果是「新增几何 0、新增工况 0、新增任务 0、已存在跳过 4」。它不会删行、不会清状态、不会动已有记录。
 - `import` 要求库已存在，所以新机器顺序是 `init` → `import`。
-- `check` 里的项包括：WAL / 外键 / `integrity_check`、表与索引齐全、schema 版本、三态词表、`mesh_task` 按工况唯一、`geometry_id` 与冻结值一致、钳位在哈希之前……当前 48 项全过。
+- `check` 里的项包括：WAL / 外键 / `integrity_check`、表与索引齐全、schema 版本、状态词表（建模三态 / 任务四态）、`mesh_task` 按工况唯一、`geometry_id` 与冻结值一致、钳位在哈希之前……当前 46 项全过。
 
 ### 3.2 "移植数据库"到底移植什么
 
@@ -246,7 +246,7 @@ $rows | Where-Object { $_.geometry_id -eq "g48ee1449b30c" } |
 
 `label` 即输入表中填写的 `C01`、`C02`……需要运行某一工况时，使用该行对应的 `condition_id`。
 
-`export` 还有两种格式：`--format index`（写 `data_lib\index.json` 只读索引）、`--format queue`（写交接指针，手工运行不需要）。加 `--status pending|repairing|queued` 可仅导出指定状态的行（默认 `all`）。
+`export` 还有 `--format index`（写 `data_lib\index.json` 只读索引，手工运行不需要）。加 `--status all|pending|repairing|queued|blocked` 可仅导出指定状态的行（默认 `all`）。
 
 ### 3.4 修改数值的方式
 
@@ -257,6 +257,43 @@ $rows | Where-Object { $_.geometry_id -eq "g48ee1449b30c" } |
 - 需要重新执行已过审的任务 → `python scripts\db.py requeue --help`（手工运行不需要，索引见附录 B）。
 
 ⚠️ **从输入表删除行不会删除库中的行**：`import` 为追加型，从 CSV 中删除某一行后，对应的几何 / 工况 / 任务仍保留在库中，`export` 仍会导出。当前即处于该状态：两张输入表各只含 1 个几何（`g48ee1449b30c`），库中却有 2 个几何——`g692bcb5d5e50` 是更早版本的表留下的历史行，执行 DATCOM 时仍会被一并导出（因此需要 2 次 `datcom.exe`）。如需删除，需要另行执行写库操作（`db.py` 目前没有删行子命令），手工运行阶段建议仅增不删。
+
+### 3.5 `db.py` 的接口清单（哪些命令会改库）
+
+`db.py` 是唯一写库入口，其子命令分两类：只读命令不改库，写库命令会改动数据。全局参数 `--database <路径>` 对所有子命令生效，取库顺序为 `--database` > 环境变量 `MISSILE_DB` > `workspace.json` 的 `database` 字段。
+
+只读命令（不写库，适合查询与核对）：
+
+| 子命令 | 作用 | 常用写法 |
+| --- | --- | --- |
+| `check` | 结构、PRAGMA、规范化、约束自检，共 46 项 | `python scripts\db.py check` |
+| `identify` | 由参数算 `geometry_id` / `condition_id`，不写库；内联 JSON 在 Windows 下会丢引号，改用 JSON 文件 | `python scripts\db.py identify --geometry-file <g.json> --condition-file <c.json>` |
+| `centroid` | 读回 SpaceClaim 实测质心（`geometry.cg_*`） | `python scripts\db.py centroid --geometry-id g48ee1449b30c` |
+| `export` | 导出只读视图：`cases-csv`（宽表）、`index`（索引 JSON） | `python scripts\db.py export --format cases-csv --out data_lib\runtime\batch_inputs\all_cases.csv` |
+
+写库命令（会改动数据，"触及的表"一列说明影响范围）：
+
+| 子命令 | 触及的表 | 作用 | 常用写法 |
+| --- | --- | --- | --- |
+| `init` | 全部（建表与迁移） | 建表、沿迁移链逐版升级、写 `meta.schema_version`；幂等，可重复执行 | `python scripts\db.py init` |
+| `import` | `geometry`、`geometry_state`、`condition`，以及 `cfd_task`（`--table high`）或 `datcom_task`（`--table low`） | 导入 23 列输入表；追加型、幂等；`--dry-run` 只校验不写库 | `python scripts\db.py import --table low` |
+| `record-review` | `review`、对应任务表、`geometry_state`（模型过审时另写 `geometry.cg_*`）、`report` | 唯一审核入库入口：写审核凭证、推进状态、回填产物或系数；自修预算耗尽时把任务置 `blocked` 并开上报单 | `python scripts\db.py record-review --file data_lib\runtime\reviews\mesh_<run_id>.json` |
+| `report` | `report` | 手工写一条问题单（失败、超时、待人工处理） | `python scripts\db.py report --stage datcom --geometry-id <id> --run-id <run_id> --error "..."` |
+| `resolve-report` | `report` | 结单：写 `resolution` 与 `status`（`resolved` / `dismissed`），保留原记录 | `python scripts\db.py resolve-report --report-id <id> --resolution "已修复"` |
+| `requeue` | 对应任务表、`report`（结单时）、`task_process`（清领取） | 把一行放回 `pending`（含 `blocked` 行），可同时结掉它的上报单；不改产物、不清审核历史与重试次数 | `python scripts\db.py requeue --stage fluent_meshing --geometry-id <id> --condition-id <id> --resolve-reports --reason "重新计算"` |
+| `control` | `control` | 写启停开关（`workflow:` / `stage:` / `task:` 三级） | `python scripts\db.py control set --target stage:datcom --state paused --reason "..."` |
+| `claim` | 对应任务表（`claimed_at`、`run_id`）、`task_process`（pid 登记） | 原子领取一条 `pending` 行；正常由 `watch.py` / `dispatch.py` 调用 | `python scripts\db.py claim --stage fluent_meshing --limit 1` |
+| `release-claim` | 对应任务表、`task_process`、`report` | 放弃一次作废的领取：清 `claimed_at`、注销 pid、任务回 `pending`、开上报单 | `python scripts\db.py release-claim --run-id <run_id>` |
+| `repair-timeout` | `report` | 扫描 `repairing` 超时的行，按阶段 + 几何 + 工况去重写上报单；不改变任务进度 | `python scripts\db.py repair-timeout --timeout 1800` |
+| `repair-mesh-migration` | `mesh_task` | 一次性数据修正：把未按工况验证的旧网格行改回 `pending` 并清空路径与运行号 | `python scripts\db.py repair-mesh-migration` |
+| `gc` | `geometry_state`、`mesh_task`，并删除磁盘产物 | 清理"全部工况已通过"的几何产物；默认只列出将要删除的文件，加 `--apply` 才真删 | `python scripts\db.py gc`（确认后加 `--apply`） |
+
+使用规则：
+
+- 手工运行阶段只需 `init`、`import`、`export`、`check` 四个命令；其余命令服务于审核、派发与故障处理。
+- 任何脚本与子智能体均不直接打开 SQLite 写入，一律经上表命令，以免出现 `database is locked` 与半途中断的事务。
+- 状态只由 `review.py` 判定、`db.py record-review` 入库；不得用其它方式改写任务状态。
+- `requeue` 不清零重试次数：已被置 `blocked` 的任务放回 `pending` 后若再次被拒，会立刻回到 `blocked` 并重新开上报单。
 
 ---
 
@@ -635,8 +672,8 @@ if ($LASTEXITCODE -ne 0) { throw "DATCOM 存在失败算例，请查看 data_lib
 
 | 接口 | 位置 / 形状 |
 | --- | --- |
-| 上游交接 | `data_lib/queues/meshing_for_solution/<run_id>.json`：`schemaVersion`、`queue`、`run_id`、`geometry_id`、`condition_id`、`artifact{rel_path,size,sha256}`、`review_id`、`approved_at` |
-| 网格文件 | 上面 JSON 的 `artifact.rel_path`（相对工作区），目前指 `data_lib/runs/high/fluent_meshing/<run_id>/<geometry_id>_mesh.msh.h5` |
+| 上游交接 | 查 `mesh_task`：`status='queued'` 且 `mesh_path` 非空，取该行 `run_id` / `mesh_path`；同 `run_id` 的 `review` 行给出 `verdict='passed'` 与 `artifact_sha256`，用于复核产物。原先的 `data_lib\queues\` 指针目录已移除，不再经文件交接 |
+| 网格文件 | `mesh_task.mesh_path`（相对工作区），目前指 `data_lib/runs/high/fluent_meshing/<run_id>/<geometry_id>_mesh.msh.h5` |
 | 工况 | 库表 `condition(mach, alpha_deg, altitude_m)`，`run_id` 中段就是 `condition_id` |
 | 产物目录 | `data_lib/runs/high/fluent_solution/<run_id>/`，含 `run.json`（`status` + `verification.runtimeVerified`）与 `result.json` |
 | 结果 | 只能经审核入库，写进 `cfd_task` 的 `CL` / `CD` / `CM` / `converged` / `residual` |
@@ -680,26 +717,29 @@ if ($LASTEXITCODE -ne 0) { throw "DATCOM 存在失败算例，请查看 data_lib
 
 ## 附录 A：库表与状态词（用于理解日志）
 
-四个阶段共用同一套三态词表（库中存储英文码）：
+状态词分两套，库中存储英文码：
 
-| 代码 | 中文 | 含义 |
-| --- | --- | --- |
-| `pending` | 待处理 | 已入库 / 刚建行 / 脚本已完成**待审核** |
-| `repairing` | 修理中 | 审核不通过，或进程非正常消失 |
-| `queued` | 排队中 | **审核通过**，可被下一流程领取 |
+| 代码 | 中文 | 含义 | 适用 |
+| --- | --- | --- | --- |
+| `pending` | 待处理 | 已入库 / 刚建行 / 脚本已完成**待审核** | 四张表 |
+| `repairing` | 修理中 | 审核不通过，或进程非正常消失 | 四张表 |
+| `queued` | 已完成 | **审核通过**，可被下一流程取用；`review.verdict = passed` 写到的就是它 | 四张表 |
+| `blocked` | 未完成 | 自修预算（`SELF_REPAIR_BUDGET` = 2 次）耗尽仍不过：自动流程停手，等人工处理 | 仅三张任务表 |
 
-状态记录在四张表上，同一套词表、四组行：
+状态记录在四张表上，粒度不同：
 
-| 阶段 | 状态字段 | 粒度 |
-| --- | --- | --- |
-| SpaceClaim | `geometry_state.model_status` | 按几何 |
-| Fluent Meshing | `mesh_task.status` | 按 `(geometry_id, condition_id)` |
-| Fluent Solution | `cfd_task.status` | 按 `(geometry_id, condition_id)` |
-| DATCOM | `datcom_task.status` | 按 `(geometry_id, condition_id)`，执行时按"几何 + 高度"合批 |
+| 阶段 | 状态字段 | 粒度 | 是否接受 `blocked` |
+| --- | --- | --- | --- |
+| SpaceClaim | `geometry_state.model_status` | 按几何 | 否（建模保持三态） |
+| Fluent Meshing | `mesh_task.status` | 按 `(geometry_id, condition_id)` | 是 |
+| Fluent Solution | `cfd_task.status` | 按 `(geometry_id, condition_id)` | 是 |
+| DATCOM | `datcom_task.status` | 按 `(geometry_id, condition_id)`，执行时按"几何 + 高度"合批 | 是 |
+
+`blocked` 只有一处写入：审核被拒且该任务的累计被拒次数超过自修预算时由 `record_review` 写入，同一次写入还会生成一条 `open` 上报单；人工处理后可执行 `python scripts\db.py requeue ... --resolve-reports` 放回 `pending`。建模表保持三态，其失败仍停在 `repairing` 并靠上报单提请人工。
 
 12 张表：`meta` `geometry` `geometry_state` `condition` `mesh_task` `cfd_task` `datcom_task` `review` `report` `training_round` `task_process` `control`。
 
-手工运行时不需要关心状态机；如需走审核与派发，入口是附录 B 里的 `watch.py` / `dispatch.py` / `review.py` / `control.py`，规则以 `scripts\db.py`（`TASK_STATUSES` / `CLAIM_GATES` / `SELF_REPAIR_BUDGET` / `record_review`）为准。
+手工运行时不需要关心状态机；如需走审核与派发，入口是附录 B 里的 `watch.py` / `dispatch.py` / `review.py` / `control.py`，规则以 `scripts\db.py`（`MODEL_STATUSES` / `TASK_STATUSES` / `CLAIM_GATES` / `SELF_REPAIR_BUDGET` / `record_review`）为准。
 
 ## 附录 B：`scripts\` 各脚本职责
 
@@ -708,7 +748,7 @@ if ($LASTEXITCODE -ne 0) { throw "DATCOM 存在失败算例，请查看 data_lib
 | 文件 | 作用 | 常用调用 |
 | --- | --- | --- |
 | `db.py` | **唯一写库入口**。建表与自检、16 参数规范化与哈希身份、`import` / `export`、原子领取、记审核、上报单、重排、启停表、`gc` | `python scripts\db.py check`、`python scripts\db.py import --table low` |
-| `watch.py` | 唯一推进器。仅处理 `queued`：建模过审后为每个工况创建 `mesh_task` 行、启动网格子进程、僵死回收、恢复被 `gc` 删除过产物的行 | `python scripts\watch.py --once` |
+| `watch.py` | 唯一推进器。只认 `queued`，把它推到下一个流程；建模过审后为每个工况新建 `pending` 的 `mesh_task` 行、启动网格子进程、僵死回收、恢复被 `gc` 删除过产物的行，并在输出里提示 `blocked`（未完成）的行 | `python scripts\watch.py --once` |
 | `dispatch.py` | 执行器。原子领取一条 `pending`、拼装命令行、启动子进程、超时终止整棵进程树、成功后置回 `pending` | `python scripts\dispatch.py --stage spaceclaim --once` |
 | `control.py` | 启停开关（`start` / `pause` / `stop` / `status`），`stop` 确认进程已终止后才修改状态 | `python scripts\control.py status` |
 | `review.py` | 审核判据，四个 `kind`（`model` / `mesh` / `solution` / `datcom`）各一套确定性检查；加 `--record` 才写入数据库 | `python scripts\review.py --kind mesh --run-id <run_id> --record` |

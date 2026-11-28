@@ -129,7 +129,18 @@ def scan_once(database: str | None, *, dispatch_enabled: bool = True) -> list[st
                     f"网格建行：{geometry_id} 为 {len(created)} 个工况新建 mesh_task"
                     f"（pending）：{', '.join(created)}")
 
-        # ---- 5. 推进 queued 的网格 → 求解 ----
+        # ---- 5. 未完成（blocked）的行：自动流程不再碰，每轮提示一次等人工 ----
+        for table, label in (("mesh_task", "网格"), ("cfd_task", "求解"),
+                             ("datcom_task", "低保真")):
+            stuck = conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE status=?", (db.BLOCKED_STATUS,)
+            ).fetchone()[0]
+            if stuck:
+                events.append(
+                    f"未完成：{label}有 {stuck} 条 {db.BLOCKED_STATUS}"
+                    "（自修预算耗尽，等人工处理；要重跑用 python scripts\\db.py requeue）")
+
+        # ---- 6. 推进 queued 的网格 → 求解 ----
         for stage, message in UNIMPLEMENTED_STAGES.items():
             pending = conn.execute(
                 "SELECT COUNT(*) FROM mesh_task WHERE status='queued'"
@@ -137,7 +148,7 @@ def scan_once(database: str | None, *, dispatch_enabled: bool = True) -> list[st
             if pending and stage == "fluent_solution":
                 events.append(f"跳过 {stage}：{pending} 条 queued 网格可以求解，但{message}")
 
-        # ---- 6. 触发真正能跑的阶段（每个阶段每轮最多起一个子进程）----
+        # ---- 7. 触发真正能跑的阶段（每个阶段每轮最多起一个子进程）----
         if not dispatch_enabled:
             queued_mesh = conn.execute(
                 "SELECT COUNT(*) FROM mesh_task WHERE status='pending'"
