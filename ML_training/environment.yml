@@ -1,0 +1,33 @@
+# 低保真气动回归的专用环境。
+#
+# 为什么是第三个环境：AGENTS.md 规定 `_deps`（PyFluent，CPython 3.10）与
+# `.mesh_inspect_deps_313`（网格检查，CPython 3.13）互不相容、不得混用；ML 是第三件事，
+# 就独立成第三个环境，装在 conda 的 envs 目录（仓库之外），不污染 Git、不影响前两个。
+#
+# 创建（在仓库根执行；conda 在 D:\Program Files\anaconda3）：
+#     & "D:\Program Files\anaconda3\Scripts\activate.bat"
+#     conda env create -f ML_training\environment.yml
+#     conda run -n aero-ml python -c "import sklearn, scipy, pandas; print('ok')"
+#
+# 用 conda-forge 而不是 defaults：避开 Anaconda defaults 频道的商用许可约束，
+# 且 Windows 轮子更全。版本号是 2026-11-28 建库时实测的值（见下方注释），
+# 换机器重建时若某个 pin 在新日期已下架，放宽到同一个小版本即可。
+name: aero-ml
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11.18        # 选 3.11 而不是 3.13：将来上 torch / gpytorch / botorch 时轮子更及时
+  - numpy=2.4.6
+  - scipy=1.17.1
+  - pandas=3.1.1
+  - scikit-learn=1.9.1    # GaussianProcessRegressor / KFold / StandardScaler
+  - matplotlib=3.11.2     # 无显示环境用 Agg 后端出图
+  - joblib=1.6.0          # 存 model_*.joblib
+  # BLAS 必须用 OpenBLAS，不能用默认的 MKL：2026-11-28 实测，本机这个组合下
+  # MKL 的 LAPACK 一调用 cholesky 就把进程打崩（Windows fatal exception 0xc06d007f，
+  # 连 np.linalg.cholesky(np.eye(200)) 都过不去），KMP_DUPLICATE_LIB_OK 与线程数都救不回来；
+  # 换成 OpenBLAS 后 400×400 的 Cholesky 与 GPR 拟合全部正常。
+  - libblas=*=*openblas
+  - liblapack=*=*openblas
+# 暂不安装：torch / gpytorch / botorch（贝叶斯优化与自定义核才需要）、
+# optuna、mlflow、xgboost。第一版一个都用不上，装多了 environment.yml 反而难复现。
