@@ -16,7 +16,7 @@
 | 1 | 写输入表 | 在 `data_lib\inputs\*.csv` 中填写 23 列数值 | 手工编辑（Excel / 记事本） | `data_lib\inputs\` |
 | 2 | 入库 | 表 → `missile.db`，同时计算 `geometry_id` / `condition_id` | `python scripts\db.py import` | `data_lib\datasets\SQLite\missile.db` |
 | 3 | 建模 | 16 个几何参数 → SpaceClaim 模型 `.scdoc` | `node spaceclaim\scripts\missile.mjs` | `data_lib\runs\high\spaceclaim\<run-id>\` |
-| 4 | 网格生成 | `.scdoc` → Fluent 网格 `.msh.h5`（按工况计算边界层） | `cmd /c fluent_meshing\run_meshing.cmd` | `data_lib\runs\high\fluent_meshing\<run-id>\` |
+| 4 | 网格生成 | `.scdoc` → Fluent 网格 `.msh.h5`（按工况计算边界层） | `cmd /c fluent_meshing\run_meshing.cmd`；单工况调试推荐 `.\scripts\mesh-one.ps1`（§5.6） | `data_lib\runs\high\fluent_meshing\<run-id>\` |
 | 5 | 低保真气动 | 几何 + 来流 → DATCOM 系数（派发链路由 `db.py record-review` 写进 `datcom_task`） | `python DATCOM\scripts\01_batch_datcom.py` | `data_lib\runs\low\<geometry_id>\` |
 | 6 | 高保真求解 | 网格 + 工况 → CFD 系数 | **脚本未实现**（见 §8） | `data_lib\runs\high\fluent_solution\` |
 
@@ -484,6 +484,8 @@ python DATCOM\scripts\05_batch_pointcloud.py --all --summary-out data_lib\runtim
 
 网格**按工况分别生成**：同一几何在不同马赫数下边界层首层高度相差一个量级，共用一份网格必然有工况落在 y+ 目标之外。因此每次运行对应一个几何 × 一个工况。
 
+日常单工况调试用**一个**入口就够：`.\scripts\mesh-one.ps1 -GeometryId <g> -ConditionId <c>`（见 §5.6）。它把下面 5.1–5.5 的每一步串起来，并读回验收结论；5.1–5.5 说明的仍是每一步在做什么、产物在哪，手工分步执行时照此操作。
+
 ### 5.1 计算该工况的边界层设计值
 
 公式与参数只有一份：`fluent_meshing\boundary_layer.py`。手工运行时直接从库中计算（与派发器使用同一函数，保证审核比对的是同一组数值）：
@@ -595,6 +597,95 @@ cmd /c fluent_meshing\mesh_check.cmd data_lib\runs\high\fluent_meshing\<run-id>\
 | --- | --- |
 | `python fluent_meshing\tools\probe_regions.py --geometry <file.scdoc> [-n N]` | 启动会话并打印导入后的 label / region / zone 名称，用于排查命名问题 |
 | `python fluent_meshing\tools\compare_with_reference.py <new.wft> [<ref.wft>]` | 将生成的 workflow 与历史参考逐任务对比 |
+
+### 5.6 一条命令完成单工况网格：`scripts\mesh-one.ps1`
+
+§5.1–5.3 是"手工分步"的做法。日常单工况调试用这一个入口，它按库里的
+`(geometry_id, condition_id)` 把 5.1–5.3 全做完，并读回验收结论：
+
+```powershell
+.\scripts\mesh-one.ps1 `
+    -GeometryId  "g48ee1449b30c" `
+    -ConditionId "cc0bead8ebf3d"
+```
+
+`-ModelRunId` 可省略（默认取 `geometry_state.model_path`，即建模审核通过时写下的那份）。
+
+若本机执行策略是 `Restricted`（很多机器默认如此），改成
+`powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\mesh-one.ps1 -GeometryId <g> -ConditionId <c>`
+即可，与 `run.ps1` 的处理方式相同（见 §10）。
+
+它依次做这些事（`-PlanOnly` 只做第 1–5 步的核对与计算外加路径检查，不复制模型、不启动 Fluent）：
+
+1. **核对参数**：`-GeometryId` 与 `-ConditionId` 都必须给（这里没有默认工况）；
+2. **查库**：几何 / 工况都必须存在，且 `cfd_task` 里有这对组合——**工况必须属于该几何**，
+   两个 id 随便拼会在这里被挡住；
+3. **定位模型**：默认 `geometry_state.model_path`；`-ModelRunId` 可指定某个过审的历史建模运行；
+4. **按原有验收要求核模型**：在 `data_lib\runs\high\spaceclaim\` 下、文件名以 `geometry_id`
+   开头、非空，且 **SHA256 与建模审核记录一致**（模型在审核后被重新保存过就直接拒绝，
+   证据链不能断）；
+5. **算边界层**：调 `fluent_meshing\boundary_layer.py` 的 `design_for_condition` 按该工况
+   算首层高度 / 层数 / 增长率 / y+，公式只有那一份，PowerShell 里没有第二套；
+6. **生成 run-id 与路径**：默认 `<geometry_id>__<condition_id>__<UTC 时间戳>`，网格产物
+   `<geometry_id>_mesh.msh.h5`（与 `dispatch.py` 同名同目录）；运行目录 / 网格文件 / 暂存目录
+   三者只要已存在就报错，绝不覆盖；
+7. **复制模型**：建独占的暂存目录，复制成 **`missile.scdoc`**（主干必须是 `missile`，见 §5.2），
+   复制完再核一次 SHA256；原始 `.scdoc` 全程只读；
+8. **启动 Fluent**：`cmd /c call ...run_meshing.cmd`，透传 `--condition-id` / `--first-height` /
+   `--layers` / `--growth-rate` / `--y-plus-target`（格式与 `dispatch.py` 逐个参数一致），
+   并取到 Fluent Meshing 的退出码；
+9. **判验收**：读 `run.json` / `quality.json` / `mesh-inspection.json`，判定 `PASSED` /
+   `FAILED` / `STOPPED`，失败时指出失败阶段（超时 / 质量检查 / 独立复核）；
+10. **汇总**：打印 geometry / condition / 两个 run-id、模型路径、网格输出、首层高度、层数、
+    增长率、目标 y+、退出码、最终验收状态、日志位置，并写一份手工运行记录。
+
+**参数**
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `-GeometryId` | **必填** | `geometry` 表的 `geometry_id` |
+| `-ConditionId` | **必填** | `condition` 表的 `condition_id`，必须属于该几何 |
+| `-ModelRunId` | 取 `geometry_state.model_path` | 指定用哪一次过审的建模运行 |
+| `-MeshRunId` | 自动生成 | 指定 run-id；库里已用过或目录已存在都会报错 |
+| `-Database` | `workspace.json` 的 `database` | 库路径（与 `db.py` 同一优先级） |
+| `-PlanOnly` | 关 | 只做 1–5 步：查库、模型核对、边界层计算，不复制、不启动 Fluent |
+| `-Processors` | 不给则用 `mesh_runner.py` 默认值 | 原样透传 `-n`（Fluent 进程数） |
+| `-StartTimeout` / `-Timeout` | 不给则用 `mesh_runner.py` 默认值 | 原样透传等待启动 / 总时限（秒） |
+| `-StopAfter` | 不设 | 分段调试：`import` / `sizing` / `surface` / `describe` / `share` / `regions` / `update-regions` / `bl` / `volume` |
+| `-ShowGui` / `-KeepFluent` | 关 | 原样透传，便于开界面检查 |
+| `-DrawSizeControl` | 不给则用 `mesh_missile.py` 默认值 | `true` / `false` |
+| `-KeepStagedModel` | 关 | 保留模型暂存副本（默认跑完就删，与派发器一致） |
+| `-Launcher` | `fluent_meshing\run_meshing.cmd` | 只在"不启动 Fluent 的调用链自检"时指向替身脚本 |
+
+**退出码**：`0` = PASSED、`1` = FAILED、`2` = 前置校验 / 启动前失败、`3` = STOPPED
+（分段调试主动停止，`run.json.status = STOPPED`，**没有做完整验收**，不能当合格网格用）。
+
+**失败阶段与先看哪里**
+
+| 失败阶段 | 先看哪里 |
+| --- | --- |
+| 参数不合法 / 数据库中找不到几何 / 工况 / 工况与几何不匹配 | 屏幕输出；`python scripts\db.py export --format cases-csv` 查 id |
+| 建模尚未通过审核 / 指定的 model_run_id 没有建模审核记录 | `python scripts\review.py --kind model --run-id <model_run_id>` |
+| SpaceClaim 模型不存在 / 不符合验收要求 / SHA256 与审核记录不一致 | `data_lib\runs\high\spaceclaim\<model_run_id>\run.json` |
+| 边界层参数计算失败 | `python fluent_meshing\boundary_layer.py --length <L> --mach <Ma> --altitude <h>` |
+| 模型复制失败 / 模型暂存目录已存在 / 网格运行目录已存在 | 屏幕输出里的源 / 目标路径；换一个 `-MeshRunId` |
+| Fluent 启动失败（退出码 2 / 3） | `fluent_meshing\.python-path`、`run_meshing.cmd` 的入口脚本 |
+| 网格生成超时 | `<run 目录>\pipeline.log`、`supervisor.log`；加大 `-Timeout` 或 `-StopAfter` 分段定位 |
+| 网格质量检查失败 | `<run 目录>\quality.json`、`quality-native.json`、`validation.trn` |
+| 独立 Python 复核失败 | `fluent_meshing\.mesh-inspect-python`、`<run 目录>\mesh-inspection.json` |
+| 不分阶段的总线索 | `data_lib\runtime\logs\manual_mesh_<mesh_run_id>.log`（本入口自己的记录） |
+
+**手工运行与自动派发的区别（重要）**
+
+`mesh-one.ps1` 是**手工调试**入口，它**不写任何数据库状态**：不改 `mesh_task.status`、
+不写 `mesh_path`、不产生 `review` 行，也**不会入库**——因此 `review.py --kind mesh --run-id`
+认不出手工运行（库里没有这一行）。成功的运行目录留在
+`data_lib\runs\high\fluent_meshing\<run-id>\`；失败的按既有规则被移到
+`feedback\fluent_meshing\<run-id>\`。
+
+要让这次网格进入数据库、被下游取用，必须走派发：`dispatch.py --stage fluent_meshing` 领一条 →
+跑 → 置回 `pending` → `review.py --kind mesh --run-id <id> --record` 通过才变 `queued`。
+换句话说：`mesh-one.ps1` 只保证"这条命令能把网格画出来并报清结果"，不改变任何状态机规则。
 
 ---
 
@@ -820,6 +911,7 @@ python scripts\review.py --kind mesh   --run-id <run_id> --record
 ```
 
 - `--stage` 只接受 `spaceclaim` / `fluent_meshing` / `fluent_solution` / `datcom`。`fluent_solution` 尚未实现：派发器明确拒绝启动并写一条 `open` 上报单，不假装成功。
+- **单工况手工调试**不进这条链路：用 `.\scripts\mesh-one.ps1 -GeometryId <g> -ConditionId <c>`（§5.6）。它不写库、不入库，跑完只给结论与日志位置；要入库仍然走上面的 `dispatch` + `review`。
 - `dispatch.py` 跑完把行置回 `pending` 等审核；`datcom` 是特例——它没有 LLM 审核子智能体，跑完立刻调 `review.py --kind datcom --record` 自检入库，通过即 `queued`（已完成）。
 - 审核被拒会置 `repairing` 并重试；累计被拒超过自修预算（`SELF_REPAIR_BUDGET` = 2）才置 `blocked`（未完成）并写上报单，人工处理完用 `python scripts\db.py requeue --stage datcom --geometry-id <id> --condition-id <cid> --resolve-reports` 放回队列。
 - `datcom` 的子进程用**当前解释器**跑，需要 pandas / numpy / matplotlib；缺包时派发器在领取任务**之前**就退出（退出码 2），不消耗重试预算（见 §6 的解释器要求）。
@@ -876,6 +968,10 @@ python scripts\review.py --kind mesh   --run-id <run_id> --record
 | DATCOM 汇总里「预期 1 条 / 实际 2 条」 | 每个几何每个高度仅提供了一个攻角，需补充至两个及以上 |
 | `import` 报「第 N 行：…」整份未写入 | 修改输入表；`import` 中只要有一行不合规则整份不写 |
 | `运行 scripts is disabled on this system` | 用 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run.ps1 <mode> ...`，或直接使用本文中的原始命令 |
+| `mesh-one.ps1` 报「模型 SHA256 与审核记录不一致」 | 模型在审核之后被重新保存过（界面保存 / 读取器写回缓存都会改字节）。重跑建模并重新审核，再用新模型画网格；不要绕过这条检查 |
+| `mesh-one.ps1` 报「模型暂存目录已存在」 | 同一个 `-MeshRunId` 的上一次暂存副本还在。换一个 run-id；确认无用后可删 `data_lib\runtime\model_stage\<run-id>\`，或加 `-KeepStagedModel` 保留以便排查 |
+| `mesh-one.ps1` 结论是 `STOPPED`（退出码 3） | 用了 `-StopAfter`，是分段调试，没做完整验收；去掉该参数重跑才是完整链路 |
+| 自己手写 `cmd /c <路径含空格的启动器> …` 报「不是内部或外部命令」 | `cmd /c` 后面第一个 token 带引号时，cmd 会删掉整行首尾引号。用 `cmd /c call "<启动器>" …`（`mesh-one.ps1` 就是这么调的），或把工作区放在不含空格的路径下 |
 
 ---
 
@@ -918,6 +1014,8 @@ python scripts\review.py --kind mesh   --run-id <run_id> --record
 | `review.py` | 审核判据，四个 `kind`（`model` / `mesh` / `solution` / `datcom`）各一套确定性检查；加 `--record` 才写入数据库 | `python scripts\review.py --kind mesh --run-id <run_id> --record` |
 | `train.py` | 训练一轮并提取补点（当前为 k-NN 占位实现） | `python scripts\train.py --dry-run` |
 | `run.ps1` | 薄转发壳，13 个 mode：`spaceclaim` / `fluent_meshing` / `verify-spaceclaim` / `verify-meshing` / `spaceclaim-mcp` / `index` / `db` / `watch` / `control` / `dispatch` / `review` / `train` / `docs` | `.\scripts\run.ps1 spaceclaim --list` |
+| `mesh-one.ps1` | **单工况手工网格入口**（§5.6）：查库核对 → 定位并校验模型 → 调 `boundary_layer.py` → 暂存复制 → `cmd /c` 启动 `run_meshing.cmd` → 读 `run.json` 判 `PASSED`/`FAILED`/`STOPPED` → 打印汇总与日志。**不写库、不入库** | `.\scripts\mesh-one.ps1 -GeometryId <g> -ConditionId <c>`、`-PlanOnly` |
+| `mesh_plan.py` | `mesh-one.ps1` 的第 1 步（只读）：核对几何 / 工况 / 模型与 SHA256、按工况算边界层、给出 run-id 与全部路径；输出一行 ASCII JSON，不建目录、不写文件、不启动 Fluent | `python scripts\mesh_plan.py --geometry-id <g> --condition-id <c>` |
 | `docs.py` | 将参数默认值同步进 README 的 `<!-- AUTO-PARAMS -->` 生成块；块外正文不改动 | `python scripts\docs.py --check` |
 | `snapshot.ps1` / `rollback.ps1` / `migrate.ps1` / `retire-old.ps1` | 备份 / 回滚 / 早期一次性迁移 / 退役旧工作流 | 低频操作，执行前先查看 `--help` 与前置条件 |
 | `find-directory-owner.ps1` | 查询占用目录的进程 | `.\scripts\find-directory-owner.ps1 -Path <目录>` |
