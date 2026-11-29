@@ -28,7 +28,7 @@
 
 三条必须先建立的概念：
 
-1. **表内不保存大文件**。模型、网格、DATCOM 归档都存放在 `data_lib/runs/` 与 `data_lib/datasets/point_clouds/`，库内只保存工作区相对路径（如 `data_lib/runs/low/g692bcb5d5e50`）。因此备份库文件不等于备份产物。
+1. **表内不保存大文件**。模型、网格、DATCOM 归档都存放在 `data_lib/runs/` 与 `data_lib/datasets/point_clouds/`，库内不存文件本身。建模与网格各存一条工作区相对路径（`geometry_state.model_path`、`mesh_task.mesh_path`）；低保真不存目录，只存 `datcom_task.run_id` 与系数，目录按 `data_lib/runs/low/<geometry_id>/<run_id>/` 推导。因此备份库文件不等于备份产物。
 2. **标识由参数算出，不由人工指定**。`geometry_id` 由 16 个几何参数规范化后取哈希得到，`condition_id` 由马赫数、攻角、高度三者求得。同一组参数重复导入只会命中同一行。
 3. **只有 `scripts/db.py` 能写库**。`watch.py`、`dispatch.py`、`control.py` 都通过它读写，不各自打开数据库连接，以避免并发写入冲突与半途中断的事务。
 
@@ -48,8 +48,8 @@
 | 哈希标识 | 对规范化串取 SHA-256 后截取前 12 位十六进制（48 bit），加前缀构成标识 | `g692bcb5d5e50`、`cc0bead8ebf3d` |
 | 派生量 | 由运行结果回填、不参与标识计算的值 | `geometry.cg_x_m`（实测质心） |
 | 幂等 | 同一命令重复执行，结果与执行一次相同 | 重复 `import` 只打印"已存在跳过" |
-| 迁移（migration） | 把旧结构的库逐版升级到当前结构的登记函数 | `SCHEMA_MIGRATIONS` 中的 1→2、2→3、3→4 |
-| `schema_version` | 库结构版本号，与代码中的 `SCHEMA_VERSION` 比对 | 当前为 4 |
+| 迁移（migration） | 把旧结构的库逐版升级到当前结构的登记函数 | `SCHEMA_MIGRATIONS` 中的 1→2、2→3、3→4、4→5、5→6 |
+| `schema_version` | 库结构版本号，与代码中的 `SCHEMA_VERSION` 比对 | 当前为 6 |
 | WAL | SQLite 的一种日志模式，允许读写并发 | 库里存在 `missile.db-wal`、`-shm` |
 | 三态 / 四态 | 状态词表：建模表三态（`pending` / `repairing` / `queued`），按工况的三张任务表四态（多一个 `blocked`） | 见第 7 节 |
 | 认领（claim） | 某个进程把一行任务标记为自己在执行，字段 `claimed_at` 非空即表示已认领 | 结束时清空 |
@@ -62,7 +62,7 @@
 | 库文件 | `data_lib/datasets/SQLite/missile.db`（单文件） |
 | 日志模式 | WAL（`-wal` / `-shm` 为运行时文件，不入版本库） |
 | 连接 PRAGMA | `foreign_keys = ON`、`busy_timeout = 5000` |
-| `schema_version` | `5` |
+| `schema_version` | `6` |
 | 表数量 | 12 |
 | 索引数量 | 6：`idx_cfd_task_status`、`idx_datcom_task_status`、`idx_mesh_task_status`、`idx_geometry_state_model`、`idx_report_status`、`idx_review_kind_geometry` |
 | 写库入口 | 只经 `python scripts\db.py` |
@@ -104,8 +104,8 @@
 | 建模 | SpaceClaim 脚本 | `geometry` 的 16 参数 | `geometry_state`：状态、`model_path`、`model_run_id`；过审时回填 `geometry.cg_*` |
 | 补建网格行 | `watch.py` 调用 `db.ensure_mesh_tasks` | 该几何在 `cfd_task` 中的工况 | 按工况补建 `mesh_task` 行（`pending`） |
 | 网格 | Fluent Meshing | `geometry_state.model_path`；由 `boundary_layer.py` 算出首层高度等设计值 | `mesh_task`：`run_id`、`mesh_path`、设计值与中间量 |
-| 求解 | 预留（`fluent_solution`） | `mesh_task.mesh_path` | `cfd_task`：`CL` / `CD` / `CM`、`converged`、`residual`、产物路径 |
-| DATCOM | `01_batch_datcom.py` | 由 `db.py export --format cases-csv` 导出的批处理表 | `datcom_task`：`CL` / `CD` / `CM`、`run_id`、`result_dir` |
+| 求解 | 预留（`fluent_solution`） | `mesh_task.mesh_path` | `cfd_task`：`CL` / `CD` / `CM`、`converged`、`residual`、`run_id` |
+| DATCOM | `01_batch_datcom.py` | 直接读 `datcom_task ⋈ geometry ⋈ condition`（只 SELECT，不落中间表） | `datcom_task`：`CL` / `CD` / `CM`、`run_id`（不存运行目录，系数直接入库） |
 | 审核 | `review.py` 算判据，`db.py record-review` 入库 | 各阶段产物目录 | `review`；回填任务行 `review_id`，并推进任务状态（通过 `queued`、被拒 `repairing`、预算耗尽 `blocked`） |
 | 失败 / 超时 / 停机 | `dispatch.py`、`watch.py`、`control.py`、`review.py` | 任务行 | `report`：问题单；`control` / `task_process` 用于停机与进程登记；自修预算耗尽时任务置 `blocked` |
 
@@ -160,7 +160,7 @@
 
 - **作用**：记录每个 (几何, 工况) 的 Fluent 求解任务与气动系数。
 - **粒度**：一行 = 一个几何在一个工况下的一次求解任务。
-- **关键列**：`status`（任务四态，含 `blocked`）、`attempts`、`CL` / `CD` / `CM`、`converged`、`residual`、`run_id`、`result_dir`、`log_path`、`claimed_at`、`repair_started_at`、`review_id`、`origin`（`human` / `active_learning`）、`round_id`。
+- **关键列**：`status`（任务四态，含 `blocked`）、`attempts`、`CL` / `CD` / `CM`、`converged`、`residual`、`run_id`、`log_path`、`claimed_at`、`repair_started_at`、`review_id`、`origin`（`human` / `active_learning`）、`round_id`。
 - **示例**：`g692bcb5d5e50` / `cc0bead8ebf3d`，`status = pending`，`origin = human`，`CL` / `CD` / `CM` 均为空。
 - **现状**：8 行全部 `pending`。求解模块（`fluent_solution`）尚未实现，因此尚无系数写入；`review.py review_solution` 的判据已按约定写好，但产物不存在，运行它只会得到否决，不会记为通过。
 - **写入方**：`db.py import`（建行）；求解脚本接入后写系数（当前无）；`db.py claim`（状态推进）。
@@ -170,12 +170,13 @@
 
 - **作用**：记录每个 (几何, 工况) 的 DATCOM 任务与气动系数。
 - **粒度**：一行 = 一个几何在一个工况下的 DATCOM 任务。
-- **关键列**：`status`（任务四态，含 `blocked`）、`attempts`、`CL` / `CD` / `CM`、`run_id`、`result_dir`、`log_path`、`claimed_at`、`repair_started_at`、`review_id`、`origin`（`human` / `active_learning`）、`round_id`；比 `cfd_task` 少 `converged` 与 `residual`（DATCOM 不输出残差与收敛标志）。
+- **关键列**：`status`（任务四态，含 `blocked`）、`attempts`、`CL` / `CD` / `CM`、`run_id`、`log_path`、`claimed_at`、`repair_started_at`、`review_id`、`origin`（`human` / `active_learning`）、`round_id`；比 `cfd_task` 少 `converged` 与 `residual`（DATCOM 不输出残差与收敛标志）。
+- **没有路径列**：DATCOM 系数直接写在本表的 `CL` / `CD` / `CM` 里，不再另存一张 `aero_coefficients.csv`，也不再记运行目录；要找回某批产物，用 `run_id` 定位 `data_lib/runs/low/<geometry_id>/<run_id>/`（运行记录 `run.json`、`for005/for006/for022`、几何核对与日志都在那里）。删掉 `result_dir` 就是 v6 迁移做的事。
 - **状态**：与 `mesh_task` / `cfd_task` 同一套四态。审核被拒超过自修预算（`SELF_REPAIR_BUDGET` = 2）时，由 `db.py record-review` 把对应工况的行置 `blocked` 并写一条 `open` 上报单；自动流程不再领取它（`claim` 只取 `pending`），人工处理后可 `python scripts\db.py requeue --stage datcom ... --resolve-reports` 放回 `pending`。
-- **示例**：`g692bcb5d5e50` / `cc0bead8ebf3d`，`status = queued`，`CL = 1.575`，`CD = 0.364`，`CM = -3.735`，`result_dir = data_lib/runs/low/g692bcb5d5e50`，`review_id = r62bdd05db47a`。
+- **示例**：`g692bcb5d5e50` / `cc0bead8ebf3d`，`status = queued`，`CL = 1.575`，`CD = 0.364`，`CM = -3.735`，`run_id = g692bcb5d5e50__shared__20261031T100718Z`，`review_id = r62bdd05db47a`。
 - **注意**：一次 `datcom.exe` 调用覆盖同一几何、同一高度下的整个马赫数 × 攻角矩形，因此归档目录按几何存放，而库内仍按工况逐行登记系数。
-- **写入方**：`db.py import`（建行）；`DATCOM` 阶段写系数与产物路径；`db.py claim`（状态推进）。
-- **读取方**：`db.py export --format cases-csv`（以本表为来源任务表导出批处理输入）；`review.py review_datcom`。
+- **写入方**：`db.py import`（建行）；`review.py review_datcom` + `db.py record-review`（审核通过时写系数与 `run_id`）；`db.py claim`（状态推进）。
+- **读取方**：`01_batch_datcom.py` 直接读本表取数与来流（只 SELECT，不落中间表）；`db.py export --format cases-csv` 供人工查看整库宽表；`review.py review_datcom`。
 
 ### 5.7 `review`（审核凭证）
 
@@ -232,7 +233,7 @@
 - **作用**：保存库自身的键值信息，当前只有结构版本号。
 - **粒度**：一行 = 一个键。
 - **关键列**：`key`（主键）、`value`。
-- **示例**：`key = schema_version`，`value = 4`。
+- **示例**：`key = schema_version`，`value = 6`。
 - **用法**：`db.py init` 据此判断是否需要沿 `SCHEMA_MIGRATIONS` 逐版升级；版本与代码不一致且无登记迁移时，拒绝修改结构。
 
 ## 6 表与表的关系
@@ -300,8 +301,9 @@ meta          ── 独立表，只存 schema_version
 | v3 | 合入 `c5437aa` | 状态词由七态收缩为三态；网格由几何级改为按工况，新增 `mesh_task` | 12 |
 | v4 | `c5437aa`（2026-11-07） | 四张任务表补 `repair_started_at`；修正 v3 迁移遗留的旧网格行 | 12 |
 | v5 | 本次改动 | 三张任务表的状态词加 `blocked`（未完成），重建这三张表换掉 CHECK；建模表保持三态 | 12 |
+| v6 | 本次改动 | `cfd_task` / `datcom_task` 删掉 `result_dir` 列（重建两张表）：运行目录由 `run_id` 推导，低保真系数不再另存 CSV | 12 |
 
-`scripts/db.py` 第一次进入版本库时即为 11 张表，仓库历史中不存在五表版本；`myplan.md` 的 P0 计划同样记为"建出 11 张表"。第十二张 `mesh_task` 是后续因边界层按工况设计而增设；v5 只换状态词，不增减表。
+`scripts/db.py` 第一次进入版本库时即为 11 张表，仓库历史中不存在五表版本；`myplan.md` 的 P0 计划同样记为"建出 11 张表"。第十二张 `mesh_task` 是后续因边界层按工况设计而增设；v5 只换状态词、v6 只删一列，都不增减表。
 
 ### 8.2 五个核心表与七张附加表
 
@@ -333,7 +335,7 @@ meta          ── 独立表，只存 schema_version
 
 | 问题 | 回答 |
 | --- | --- |
-| 某个阶段有没有跑完，看哪里？ | 建模看 `geometry_state.model_status` 与 `model_path`；网格看 `mesh_task.status` 与 `mesh_path`；DATCOM 看 `datcom_task.status`、`CL` / `CD` / `CM`、`result_dir`；求解看 `cfd_task`。`status = queued` 且路径非空，表示该阶段已完成（审核通过）；`status = blocked` 表示未完成，等人工处理。 |
+| 某个阶段有没有跑完，看哪里？ | 建模看 `geometry_state.model_status` 与 `model_path`；网格看 `mesh_task.status` 与 `mesh_path`；DATCOM 看 `datcom_task.status` 与 `CL` / `CD` / `CM`（目录按 `run_id` 推导，库里不存）；求解看 `cfd_task`。`status = queued` 表示该阶段已完成（审核通过），路径类列对建模 / 网格还必须非空；`status = blocked` 表示未完成，等人工处理。 |
 | `queued` 是"通过"还是"等待"？ | 表示**已完成**：审核通过、可被下游阶段取用。它不表示正在运行。 |
 | `blocked`（未完成）是什么？怎么处理？ | 同一任务累计被拒超过自修预算（2 次）后由 `record_review` 写入，同时生成 `open` 上报单：自动流程不再领取它。人工修好后执行 `python scripts\db.py requeue --stage <阶段> --geometry-id <id> --condition-id <id> --resolve-reports`，任务回到 `pending` 并结掉上报单。`requeue` 不清重试次数，因此放回后若再次被拒，会立刻回到 `blocked` 并重新开单。 |
 | `review` 里有 `passed`，任务表里为什么没有？ | 两套词分属两层：`review.verdict` 是审核结论，任务表 `status` 是排队位置。 |

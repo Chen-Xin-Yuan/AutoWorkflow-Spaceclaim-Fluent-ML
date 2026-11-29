@@ -2,21 +2,31 @@
 """
 README 参数 → Missile DATCOM 气动计算自动化脚本
 ================================================
-输入：data_lib/inputs/cases.csv（输入总表）。同一个 geometry_id、同一个
-      altitude_m 的各行合成一次 DATCOM 调用；马赫数和攻角只取表里写出的组合。
-      --demo 与 --params / --mach / --alpha / --alt 用 scripts/demo_cases.py 里
-      固定的演示几何与来流，不读总表，只用于改码后的冒烟与快速对比。
+数据来源（默认直接读库，不落任何中间表）：库里的 `datcom_task ⋈ geometry ⋈
+      condition`，一行一个工况。同一个 geometry_id、同一个 altitude_m 的各行合成
+      一次 DATCOM 调用；马赫数和攻角只取库里有的组合。`--geometry-id` / `--altitude`
+      / `--condition-id` 用来收窄范围——派发器就靠 `--condition-id` 保证只算它刚领走
+      的那几条。本脚本对库**只 SELECT，从不写**；取数前核对 `meta.schema_version`
+      与 `scripts/db.py` 的 `SCHEMA_VERSION`，不一致就拒绝运行。
+      `--input <csv>` 是备用入口：改读外部输入表（表头同 `db.py export --format
+      cases-csv` 的导出），供要跑一份固定快照、或暂时没有库时使用。
+      `--demo` 与 --params / --mach / --alpha / --alt 用 scripts/demo_cases.py 里
+      固定的演示几何与来流，既不读库也不读表，只用于改码后的冒烟与快速对比。
 输出：data_lib/runs/low/<geometry_id>/。datcom.exe 运行时的工作目录是
       data_lib/runs/low/.work，里面仍用 for005.dat、for006.dat、for022.dat。
-      算例写完后，这些文件改名为 <geometry_id>_for005.dat 等。气动系数只写一张
-      总表 <geometry_id>_aero_coefficients.csv：同一个 geometry_id 的所有工况
-      （含不同高度）都在这一张表里，不再按工况拆成单行 CSV。
+      算例写完后，这些文件改名为 <geometry_id>_for005.dat 等。同一批的全部工况
+      系数写进 <run_id>/run.json 的 conditions 段：库里按工况回填 `datcom_task`，
+      审核也按它逐条比对。**不再另写一张 <geometry_id>_aero_coefficients.csv** ——
+      那些系数就是库里的 CL / CD / CM，CSV 只是重复一份。
 
 用法：
-    python 01_batch_datcom.py                       # 读取输入总表并计算
-    python 01_batch_datcom.py --list                # 只看总表里的算例与工况
+    python 01_batch_datcom.py                       # 读库，算库里的全部低保真任务
+    python 01_batch_datcom.py --list                # 只看算例与工况组合（不写盘）
     python 01_batch_datcom.py --dry-run             # 只生成 for005.dat 不调用 datcom
-    python 01_batch_datcom.py --demo                 # 用 demo_cases.py 的演示参数，不读总表
+    python 01_batch_datcom.py --geometry-id g48ee1449b30c          # 只算这个几何
+    python 01_batch_datcom.py --geometry-id g48ee1449b30c --altitude 0
+    python 01_batch_datcom.py --input cases.csv     # 改读外部输入表（--input 与库互斥）
+    python 01_batch_datcom.py --demo                 # 用 demo_cases.py 的演示参数
     python 01_batch_datcom.py --demo --mach 2.0 2.2 --alpha 4.0 6.0 --alt 5000
 
 几何参数（11 项，单位 m，字段名与 README / 建模程序一致）：
@@ -24,7 +34,7 @@ README 参数 → Missile DATCOM 气动计算自动化脚本
     L_W  前舵轴向位置（弹尖到舵根前缘）  C_RW 前舵根弦  C_TW 前舵梢弦  B_W 前舵展长
     L_F  后舵轴向位置                  C_RF 后舵根弦  C_TF 后舵梢弦  B_F 后舵展长
 
-不进输入总表的设计数据（鼻锥头型、舵面翼型、舵面布局、基准几何）集中在
+不进库的设计数据（鼻锥头型、舵面翼型、舵面布局、基准几何）集中在
 scripts/missile_spec.py 前部的配置区，点云脚本 04 共用同一份。
 
 DATCOM 建模约定（改动前务必读）：
@@ -57,8 +67,8 @@ DATCOM 建模约定（改动前务必读）：
 
 运行产物（`data_lib/runs/low/<geometry_id>/`）逐个文件列在 README「一、核心工作目录」的
 表里，这里不再重复维护第二份清单；本脚本只负责生成卡片、调用 datcom.exe、解析系数、
-写系数表与参数快照，几何核对产物由 scripts/report.py 生成。
-同一 geometry_id 的另一次高度会覆盖按几何命名的归档，系数总表里其它高度的行会保留。
+写运行记录与参数快照，几何核对产物由 scripts/report.py 生成。
+同一 geometry_id 的另一次高度会覆盖按几何命名的归档，`<run_id>/run.json` 按批次保留。
 输出哪几个系数由顶部 OUTPUT_COEFFICIENTS 决定（默认只要 CL / CD / CM）。
 """
 
@@ -76,22 +86,39 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-import pandas as pd
-
 from datcom_spec import (
-    CSV_NAME, DATCOM_LOG_NAME, FIN_DISPLAY_NAME, FOR005_NAME, FOR006_NAME,
+    DATCOM_LOG_NAME, FIN_DISPLAY_NAME, FOR005_NAME, FOR006_NAME,
     FOR022_NAME, GEOMETRY_CN_NAMES, INPUT_REDIRECT, M_TO_FT,
     M_TO_IN, PARAMS_NAME, REQUIRED_GEOMETRY_KEYS, SHAPE_COLUMNS, WORK_SUBDIR,
     archived_filename, normalize_geometry,
 )
-from missile_spec import (
-    BASELINE_GEOMETRY, CRUCIFORM_COUNT, FIN_PHASE, FIN_SECTION, LE_MODE,
-    XCG_M, fin_roll_angles, make_fin_section, resolve_nose_shape,
-)
-from report import (
-    append_coefficient_check, append_tecplot_geometry_check, check_tecplot_geometry,
-    parse_tecplot_geometry, print_geometry_brief, write_geometry_outputs,
-)
+
+# 第三方依赖集中在这一段：pandas（系数表）、numpy（missile_spec 的翼型段方程）、
+# matplotlib（report.py 的几何核对图）。缺包时给"换解释器"的提示而不是裸 traceback——
+# 本机 PATH 里的 Python 3.13 装了这三个，而工作区的虚拟环境（如
+# multiagents_workbench\.venv）并不带科学计算栈。
+THIRD_PARTY_MODULES = ("pandas", "numpy", "matplotlib")
+
+try:
+    import pandas as pd
+
+    from missile_spec import (
+        BASELINE_GEOMETRY, CRUCIFORM_COUNT, FIN_PHASE, FIN_SECTION, LE_MODE,
+        XCG_M, fin_roll_angles, make_fin_section, resolve_nose_shape,
+    )
+    from report import (
+        append_coefficient_check, append_tecplot_geometry_check, check_tecplot_geometry,
+        parse_tecplot_geometry, print_geometry_brief, write_geometry_outputs,
+    )
+except ModuleNotFoundError as exc:
+    missing = exc.name or "?"
+    raise SystemExit(
+        f"缺少模块 {missing}：DATCOM 算例脚本需要 "
+        + " / ".join(THIRD_PARTY_MODULES) + "。\n"
+        f"当前解释器：{sys.executable}\n"
+        "请换用装了这些包的 Python（PATH 里的 3.13），或退出当前虚拟环境后重跑；"
+        "若缺的是 datcom_spec / missile_spec / report，则是脚本目录里的文件丢失。"
+    ) from exc
 
 # =============================================================================
 # 1. 用户配置区
@@ -109,12 +136,16 @@ DATCOM_EXE = os.path.join(PROJECT_ROOT, "datcom_bin", "datcom.exe")
 WORKSPACE_ROOT = os.path.dirname(PROJECT_ROOT)
 RESULT_ROOT = os.path.join(WORKSPACE_ROOT, "data_lib", "runs", "low")
 
-# 输入总表：正式运行只读这一张表。路径相对工作区根。
-# 同一个 geometry_id 加同一个 altitude_m 单元格合成一次调用。
+# ---- 数据来源：默认读库 ----
+# 行来自 `datcom_task ⋈ geometry ⋈ condition`，一行一个工况；同一个 geometry_id 加
+# 同一个 altitude_m 合成一次调用。库路径复用 scripts/db.py 的解析顺序
+# （`--database` > 环境变量 `MISSILE_DB` > `workspace.json` > 默认相对路径），这里不重复
+# 维护第二份默认值。本脚本对库只 SELECT，从不写；取数前核对 schema 版本。
+DB_SCRIPTS_DIR = os.path.join(WORKSPACE_ROOT, "scripts")
+# 备用入口 `--input <csv>` 的必填列；可多带翼型/头型列（SHAPE_COLUMNS，缺列用默认值）。
 # 输出：RESULT_ROOT/<geometry_id>/；中间文件：RESULT_ROOT/WORK_SUBDIR/。
 # 演示入口（--demo 及其 --params / --mach / --alpha / --alt）用的是
-# scripts/demo_cases.py 里的固定几何与来流，正式运行不会加载它。
-INPUT_TABLE = os.path.join(WORKSPACE_ROOT, "data_lib", "inputs", "cases.csv")
+# scripts/demo_cases.py 里的固定几何与来流，既不读库也不读表。
 MASTER_TABLE_COLUMNS = (
     "geometry_id", "condition_id",
     "L_N", "L", "D", "L_W", "C_RW", "C_TW", "B_W",
@@ -137,7 +168,7 @@ TIMEOUT_SECONDS = 300
 
 
 # -----------------------------------------------------------------------------
-# 1.1 不进输入总表的外形数据（定义在 scripts/missile_spec.py，一般不用改）
+# 1.1 不进库的外形数据（定义在 scripts/missile_spec.py，一般不用改）
 # -----------------------------------------------------------------------------
 # 鼻锥头型、锥顶倒角、舵面翼型三参数、舵面布局、基准几何都在 missile_spec.py 前部
 # 的配置区，点云脚本 04 共用同一份，改那一处两边同时生效。
@@ -148,20 +179,21 @@ TIMEOUT_SECONDS = 300
 # 请直接改 missile_spec.py。
 
 # -----------------------------------------------------------------------------
-# 1.2 输出内容配置（CSV 表头用中文，方便直接看懂）
+# 1.2 输出内容配置（系数表不落盘，列名用中文，写进 run.json 时仍可读）
 # -----------------------------------------------------------------------------
-# 需要输出到 aero_coefficients.csv 的气动系数：(DATCOM 输出列名, CSV 中文表头)。
-# 默认只要升力 / 阻力 / 俯仰力矩；想要更多系数在这里加一行即可（列名见 for006.dat
-# 表头），例如 ("CNA", "升力系数斜率CNA")、("XCP", "压心位置XCP")。
-# 注：滚转力矩 CLL、偏航力矩 CLN 在无侧滑的对称来流下恒为 0，故默认不输出。
+# 要记录的系数：(DATCOM 输出列名, 中文列名)。这些系数进 <run_id>/run.json 的
+# conditions 段，再由 db.py record-review 按工况写进 `datcom_task`。默认只要升力 /
+# 阻力 / 俯仰力矩；想要更多在这里加一行即可（列名见 for006.dat 表头），例如
+# ("CNA", "升力系数斜率CNA")、("XCP", "压心位置XCP")。
+# 注：滚转力矩 CLL、偏航力矩 CLN 在无侧滑的对称来流下恒为 0，故默认不记录。
 OUTPUT_COEFFICIENTS = (
     ("CL", "升力系数CL"),
     ("CD", "阻力系数CD"),
     ("CM", "俯仰力矩系数CM"),
 )
 
-# 来流输入参数在 CSV 里的表头
-CSV_FLOW_NAMES = {
+# 来流输入参数在系数表里的中文列名
+FLOW_COLUMN_NAMES = {
     "mach": "马赫数",
     "alpha": "攻角(度)",
     "alt": "飞行高度(m)",
@@ -669,17 +701,18 @@ def parse_datcom_output(text):
 
 
 # =============================================================================
-# 6. 产物输出（系数表）
+# 6. 系数整理（内存里的每工况一行，只进 run.json，不落盘）
 # =============================================================================
 
 def build_output_table(df, meta):
     """
-    把解析结果整理成最终输出的 CSV 表（一行一个工况）。
+    把解析结果整理成"一行一个工况"的系数表（内存对象，不写文件）。
 
     列 = 来流输入（马赫数 / 攻角 / 高度）+ 11 个几何输入 + OUTPUT_COEFFICIENTS
-    里的气动系数。输入参数一律用中文表头，便于直接对照 README 参数。
-    **不写舵面翼型与鼻锥头型的参数**：它们属于 missile_spec.py 的固定配置，
-    不进输入也不进产物（需要知道当时用的哪套截面，看运行时控制台打印）。
+    里的气动系数。输入参数一律用中文列名，便于直接对照 README 参数。
+    **不记舵面翼型与鼻锥头型的参数**：它们属于 missile_spec.py 的固定配置，
+    不进输入也不进系数（需要知道当时用的哪套截面，看运行时控制台打印）。
+    这张表只用于第 8 步写 `run.json`；库里的 `datcom_task` 由 db.py 按工况回填。
 
     Returns
     -------
@@ -691,9 +724,9 @@ def build_output_table(df, meta):
     rows = []
     for _, row in df.iterrows():
         record = {
-            CSV_FLOW_NAMES["mach"]: row.get("MACH"),
-            CSV_FLOW_NAMES["alpha"]: row.get("ALPHA"),
-            CSV_FLOW_NAMES["alt"]: altitude_m,
+            FLOW_COLUMN_NAMES["mach"]: row.get("MACH"),
+            FLOW_COLUMN_NAMES["alpha"]: row.get("ALPHA"),
+            FLOW_COLUMN_NAMES["alt"]: altitude_m,
         }
         for key in REQUIRED_GEOMETRY_KEYS:
             record[GEOMETRY_CN_NAMES[key]] = geometry[key]
@@ -701,24 +734,24 @@ def build_output_table(df, meta):
             record[cn_name] = row.get(datcom_name, float("nan"))
         rows.append(record)
 
-    columns = [CSV_FLOW_NAMES[key] for key in ("mach", "alpha", "alt")]
+    columns = [FLOW_COLUMN_NAMES[key] for key in ("mach", "alpha", "alt")]
     columns += [GEOMETRY_CN_NAMES[key] for key in REQUIRED_GEOMETRY_KEYS]
     columns += [cn_name for _datcom_name, cn_name in OUTPUT_COEFFICIENTS]
     return pd.DataFrame(rows, columns=columns)
 
 
 def _flow_matches(row, mach, alpha):
-    """DATCOM 解析值与总表浮点按四位小数对齐。"""
+    """DATCOM 解析值与库内/输入表的来流浮点按四位小数对齐。"""
     try:
-        got_mach = float(row[CSV_FLOW_NAMES["mach"]])
-        got_alpha = float(row[CSV_FLOW_NAMES["alpha"]])
+        got_mach = float(row[FLOW_COLUMN_NAMES["mach"]])
+        got_alpha = float(row[FLOW_COLUMN_NAMES["alpha"]])
     except (TypeError, ValueError):
         return False
     return abs(got_mach - mach) <= 5e-4 and abs(got_alpha - alpha) <= 5e-4
 
 
 def attach_case_identity(table, case):
-    """给系数表加上能回到总表的三列。演示算例没有工况清单时原样返回。"""
+    """给系数表加上能回到工况清单的三列。演示算例没有工况清单时原样返回。"""
     conditions = case.get("conditions")
     if not conditions or table.empty:
         return table
@@ -735,31 +768,6 @@ def attach_case_identity(table, case):
     tagged.insert(0, "condition_id", condition_ids)
     tagged.insert(0, "geometry_id", geometry_ids)
     return tagged
-
-
-def write_summary_csv(path, table):
-    """写入系数总表。同一几何再次运行时，只替换本次工况，保留其它高度的行。
-
-    旧行按 identity 三列对齐，本次没算到的行原样留下；旧表里多出来的列（早期版本
-    写过的翼型列、或换过 OUTPUT_COEFFICIENTS 的系数列）也原样保留在表尾。
-    """
-    identity = ["geometry_id", "condition_id", "altitude_m"]
-    if os.path.isfile(path) and set(identity) <= set(table.columns):
-        old = pd.read_csv(path, encoding="utf-8-sig")
-        if set(identity) <= set(old.columns):
-            fresh = {
-                (str(row.geometry_id), str(row.condition_id), str(row.altitude_m))
-                for row in table.itertuples(index=False)
-            }
-            keep = [
-                index for index, row in old.iterrows()
-                if (str(row["geometry_id"]), str(row["condition_id"]), str(row["altitude_m"])) not in fresh
-            ]
-            merged = pd.concat([old.iloc[keep], table], ignore_index=True, sort=False)
-            # 以本次的列顺序为准；旧表里多出来的列（如果换过 OUTPUT_COEFFICIENTS）放最后。
-            order = list(table.columns) + [c for c in merged.columns if c not in table.columns]
-            table = merged.reindex(columns=order)
-    table.to_csv(path, index=False, encoding="utf-8-sig", float_format="%.6g")
 
 
 # =============================================================================
@@ -844,7 +852,7 @@ def run_one_case(case, work_dir, run_id=None):
     Returns
     -------
     dict
-        含 name / n_records / csv_path / out_dir / run_id / manifest_path 等信息；
+        含 name / n_records / conditions / out_dir / run_id / manifest_path 等信息；
         失败时抛出异常。
     """
     name = case["name"]
@@ -945,22 +953,16 @@ def run_one_case(case, work_dir, run_id=None):
     shutil.copyfile(for005_path, os.path.join(out_dir, archived_input))
     shutil.copyfile(result_path, os.path.join(out_dir, archived_raw))
 
-    # 6.1) 系数表：输入参数（中文表头）+ 只要的三个系数。整个几何只写这一张表。
-    csv_path = os.path.join(out_dir, archived_filename(name, CSV_NAME))
-    csv_written = False
+    # 6.1) 系数：只在内存里整理成"每工况一行"，供第 8 步写进 run.json。
+    #      **不写 CSV**——这些系数由 db.py record-review 按工况写进 `datcom_task`，
+    #      再单独存一份表只会和库里的值漂移。
+    table = None
     if not df.empty:
         table = attach_case_identity(build_output_table(df, meta), case)
-        try:
-            write_summary_csv(csv_path, table)
-            csv_written = True
-        except OSError as exc:
-            # 常见原因：CSV 正被 Excel 等程序打开，Windows 上会拒绝写入
-            print(f"[WARN] 算例 '{name}': 写 {os.path.basename(csv_path)} 失败（{exc}）。"
-                  f"若该文件正被 Excel 打开，关闭后重跑本脚本即可。")
         missing = [cn for datcom_name, cn in OUTPUT_COEFFICIENTS
                    if datcom_name not in df.columns]
         if missing:
-            print(f"[WARN] 算例 '{name}': DATCOM 输出里没有这些系数，CSV 对应列留空: "
+            print(f"[WARN] 算例 '{name}': DATCOM 输出里没有这些系数，运行记录对应项留空: "
                   + "、".join(missing))
         status = append_coefficient_check(geom_txt, df)
         if status:
@@ -989,16 +991,16 @@ def run_one_case(case, work_dir, run_id=None):
             }
             condition_records.append({
                 "condition_id": str(record.get("condition_id") or ""),
-                "mach": _float_or_none(record.get(CSV_FLOW_NAMES["mach"])),
-                "alpha_deg": _float_or_none(record.get(CSV_FLOW_NAMES["alpha"])),
-                "altitude_m": _float_or_none(record.get(CSV_FLOW_NAMES["alt"])),
+                "mach": _float_or_none(record.get(FLOW_COLUMN_NAMES["mach"])),
+                "alpha_deg": _float_or_none(record.get(FLOW_COLUMN_NAMES["alpha"])),
+                "altitude_m": _float_or_none(record.get(FLOW_COLUMN_NAMES["alt"])),
                 **coefficients,
             })
     manifest = {
         "schemaVersion": 1,
         "runId": run_id,
         "stage": "datcom",
-        "status": "PASSED" if (csv_written and len(df) == expected and not bad) else "FAILED",
+        "status": "PASSED" if (len(df) == expected and not bad) else "FAILED",
         "geometry_id": name,
         "altitude_m": altitude_m,
         "startedAt": started_at,
@@ -1018,7 +1020,6 @@ def run_one_case(case, work_dir, run_id=None):
         "artifacts": _artifact_records([
             os.path.join(out_dir, archived_input),
             os.path.join(out_dir, archived_raw),
-            csv_path if csv_written else None,
             geom_txt,
             geom_png,
             log_path,
@@ -1039,7 +1040,6 @@ def run_one_case(case, work_dir, run_id=None):
         "manifest_path": manifest_path,
         "status": manifest["status"],
         "conditions": condition_records,
-        "csv_path": csv_path if csv_written else None,
         "geometry_txt": geom_txt,
         "geometry_png": geom_png,
         "geometry_tecplot": tecplot_path,
@@ -1052,39 +1052,42 @@ def run_one_case(case, work_dir, run_id=None):
 # 8. 命令行与主流程
 # =============================================================================
 
-def _parse_table_float(text, row_number, column):
-    """把总表单元格解析成有限浮点数。空单元格直接报错，不用演示默认值填上。"""
+def _parse_table_float(text, where, column):
+    """把一行的单元格解析成有限浮点数。空单元格直接报错，不用演示默认值填上。
+
+    `where` 是这一行的出处（"输入表第 2 行" / "库内低保真任务第 2 行"），只用于报错。
+    """
     raw = (text or "").strip()
     if raw == "":
-        raise ValueError(f"输入总表第 {row_number} 行的 {column} 是空的。")
+        raise ValueError(f"{where}的 {column} 是空的。")
     try:
         value = float(raw)
     except ValueError as exc:
-        raise ValueError(f"输入总表第 {row_number} 行的 {column} 不是数字：{raw}") from exc
+        raise ValueError(f"{where}的 {column} 不是数字：{raw}") from exc
     if not math.isfinite(value):
-        raise ValueError(f"输入总表第 {row_number} 行的 {column} 不是有限数字：{raw}")
+        raise ValueError(f"{where}的 {column} 不是有限数字：{raw}")
     return value
 
 
-def _reject_run_id_separator(value, row_number, column):
+def _reject_run_id_separator(value, where, column):
     """run_id 从右侧两处 __ 拆开，标识本身不能再含有 __。"""
     if "__" in value:
         raise ValueError(
-            f"输入总表第 {row_number} 行的 {column} 含有 __，"
+            f"{where}的 {column} 含有 __，"
             f"无法从 run_id 右侧拆开：{value!r}"
         )
 
 
-def _case_name_from_geometry_id(geometry_id, row_number):
-    """算例目录名使用总表第一列。拒绝路径分隔符，避免写出总表目录之外。"""
+def _case_name_from_geometry_id(geometry_id, where):
+    """算例目录名使用 geometry_id。拒绝路径分隔符，避免写出结果根目录之外。"""
     name = geometry_id.strip()
     if not name or name in {".", ".."} or any(sep in name for sep in ("/", "\\", ":")):
-        raise ValueError(f"输入总表第 {row_number} 行的 geometry_id 不能作为目录名：{geometry_id!r}")
-    _reject_run_id_separator(name, row_number, "geometry_id")
+        raise ValueError(f"{where}的 geometry_id 不能作为目录名：{geometry_id!r}")
+    _reject_run_id_separator(name, where, "geometry_id")
     return name
 
 
-def _shape_from_row(row, row_number):
+def _shape_from_row(row, where):
     """读一行里的翼型与头型；缺列或空单元格回落到 `missile_spec.py` 的默认值。
 
     返回 `(section, nose, identity)`。`identity` 用来检查"同一个 geometry_id 的各行
@@ -1094,7 +1097,7 @@ def _shape_from_row(row, row_number):
     aliases = {"hex": "HEX", "hexagon": "HEX", "naca": "NACA"}
     if raw_kind and raw_kind not in aliases:
         raise ValueError(
-            f"输入表第 {row_number} 行的 fin_section_type = {raw_kind!r} 不合法，"
+            f"{where}的 fin_section_type = {raw_kind!r} 不合法，"
             "只能是 hex / naca。")
     kind = aliases.get(raw_kind)          # None = 用配置区的默认种类
 
@@ -1105,15 +1108,14 @@ def _shape_from_row(row, row_number):
         try:
             return float(text)
         except ValueError as exc:
-            raise ValueError(
-                f"输入表第 {row_number} 行的 {name} 不是数字：{text}") from exc
+            raise ValueError(f"{where}的 {name} 不是数字：{text}") from exc
 
     def integer(name):
         value = number(name)
         if value is None:
             return None
         if abs(value - round(value)) > 1e-9:
-            raise ValueError(f"输入表第 {row_number} 行的 {name} 必须是整数，收到 {value}。")
+            raise ValueError(f"{where}的 {name} 必须是整数，收到 {value}。")
         return int(round(value))
 
     effective_kind = kind or _section_params(FIN_SECTION)[0].upper()
@@ -1137,19 +1139,12 @@ def _shape_from_row(row, row_number):
     return section, nose, identity
 
 
-def load_cases_from_master_table(path):
-    """
-    从输入总表生成算例。
-
-    同一个 geometry_id 的 11 个几何尺寸必须一致。同一个 geometry_id 加同一个
-    altitude_m 单元格合成一次调用。这一组里的马赫数与攻角必须刚好构成完整的
-    矩形组合，因为一次 DATCOM 调用会计算这两个列表的全部搭配。
-    altitude_m 保留单元格原文，用来拼 run_id，不另做小数格式化。
-    """
+def _read_master_rows(path):
+    """读外部输入表（`--input` 入口），返回行列表；缺可选列时给出提示。"""
     if not os.path.isfile(path):
         raise FileNotFoundError(
-            f"找不到输入总表：{path}\n"
-            "正式运行只读这张表。顶部的几何、马赫数、攻角和 --params 只用于 --demo。"
+            f"找不到输入表：{path}\n"
+            "不给 --input 时默认读库；要用外部表请确认路径（相对路径以工作区根为准）。"
         )
 
     with open(path, "r", encoding="utf-8-sig", newline="") as handle:
@@ -1158,7 +1153,7 @@ def load_cases_from_master_table(path):
         missing = [column for column in MASTER_TABLE_COLUMNS if column not in header]
         if missing:
             raise ValueError(
-                "输入总表缺少列：" + ", ".join(missing)
+                "输入表缺少列：" + ", ".join(missing)
                 + "。需要的必填列是：" + ",".join(MASTER_TABLE_COLUMNS)
                 + "；可选的翼型/头型列：" + ",".join(SHAPE_COLUMNS)
             )
@@ -1166,63 +1161,174 @@ def load_cases_from_master_table(path):
         if absent:
             print("[INFO] 输入表没有这些列，按 missile_spec.py 的默认值处理："
                   + ", ".join(absent))
-        raw_rows = list(reader)
+        return list(reader)
 
+
+def load_cases_from_master_table(path):
+    """从外部输入表生成算例（`--input` 入口）。"""
+    return _build_cases_from_rows(_read_master_rows(path), "输入表")
+
+
+# -----------------------------------------------------------------------------
+# 数据库取数（默认入口）：只 SELECT，读到内存后立刻关连接，DATCOM 那几秒不占库。
+# -----------------------------------------------------------------------------
+def _load_db_module():
+    """懒导入 `scripts/db.py`：只有读库才需要它，`--demo` / `--input` 不加载。
+
+    复用它的库路径解析、`SCHEMA_VERSION` 与连接参数（PRAGMA），本脚本不写库。
+    """
+    if DB_SCRIPTS_DIR not in sys.path:
+        sys.path.insert(0, DB_SCRIPTS_DIR)
+    import db  # noqa: PLC0415 —— 放在函数内，避免给 --demo / --input 引入库依赖
+
+    return db
+
+
+def database_path(cli_value=None):
+    """库文件路径（解析顺序见 `scripts/db.py`）：读库与打印共用这一处。"""
+    return _load_db_module().resolve_database(cli_value)
+
+
+def _read_database_rows(database=None, geometry_id=None, altitude=None,
+                        condition_ids=None):
+    """从 `datcom_task ⋈ geometry ⋈ condition` 读出行，列名与输入表一致。
+
+    三个过滤条件都为 None 时取库里全部低保真任务。库内取出的值统一转成字符串、
+    `NULL` 转空串，好让 `_build_cases_from_rows` 复用同一套按文本写的校验。
+    """
+    db = _load_db_module()
+    db_path = database_path(database)
+    if not db_path.exists():
+        raise FileNotFoundError(f"找不到数据库：{db_path}\n先运行：python scripts\\db.py init")
+
+    columns = [
+        "t.geometry_id AS geometry_id",
+        "t.condition_id AS condition_id",
+        *(f"g.{key} AS {key}" for key in REQUIRED_GEOMETRY_KEYS),
+        *(f"g.{key} AS {key}" for key in SHAPE_COLUMNS),
+        "c.mach AS Ma",
+        "c.alpha_deg AS alpha_deg",
+        "c.altitude_m AS altitude_m",
+    ]
+    conditions = []
+    params: list[object] = []
+    if geometry_id:
+        conditions.append("t.geometry_id = ?")
+        params.append(geometry_id)
+    if altitude is not None:
+        conditions.append("ABS(c.altitude_m - ?) < 1e-9")
+        params.append(float(altitude))
+    if condition_ids:
+        conditions.append(
+            "t.condition_id IN (" + ", ".join("?" for _ in condition_ids) + ")")
+        params.extend(condition_ids)
+    statement = (
+        "SELECT " + ", ".join(columns)
+        + " FROM datcom_task t"
+        " JOIN geometry g ON g.geometry_id = t.geometry_id"
+        " JOIN condition c ON c.condition_id = t.condition_id"
+        + (" WHERE " + " AND ".join(conditions) if conditions else "")
+        + " ORDER BY t.geometry_id, c.altitude_m, c.mach, c.alpha_deg"
+    )
+
+    conn = db.connect(db_path)
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        version = row[0] if row else None
+        if version != db.SCHEMA_VERSION:
+            raise ValueError(
+                f"库内 schema_version={version!r} 与本工作区的 {db.SCHEMA_VERSION!r} 不一致；"
+                "先运行 python scripts\\db.py init 完成迁移再取数。")
+        rows = conn.execute(statement, params).fetchall()
+    finally:
+        conn.close()
+
+    if not rows:
+        raise ValueError(
+            f"库里没有取到低保真任务：{db_path}"
+            "（--geometry-id / --altitude / --condition-id 过滤后为空；"
+            "先确认数据已导入：python scripts\\db.py import --table low）")
+    # 与 CSV 行同构：值一律成字符串，NULL 视为空单元格。
+    return [{key: ("" if value is None else str(value)) for key, value in dict(item).items()}
+            for item in rows]
+
+
+def load_cases_from_database(database=None, geometry_id=None, altitude=None,
+                             condition_ids=None):
+    """从库里直接生成算例（默认入口）：不落 CSV、不经过任何中间文件。
+
+    三个过滤条件任一为 None 表示该维度不过滤。派发器给 `condition_ids`，保证只算
+    它刚领走的那几条，不会把同组的其他行一起算掉。
+    """
+    return _build_cases_from_rows(
+        _read_database_rows(database, geometry_id, altitude, condition_ids),
+        "库内低保真任务")
+
+
+def _build_cases_from_rows(raw_rows, source):
+    """把「一行一个工况」的表校验、分组、拼成算例；库与外部表两条入口共用这一份。
+
+    同一个 geometry_id 的 11 个几何尺寸必须一致。同一个 geometry_id 加同一个
+    altitude_m 合成一次调用。这一组里的马赫数与攻角必须刚好构成完整的矩形组合，
+    因为一次 DATCOM 调用会计算这两个列表的全部搭配。
+    `source` 拼进报错文字，指明这一行来自哪里（"输入表第 2 行" / "库内低保真任务第 2 行"）。
+    """
     if not raw_rows:
-        raise ValueError(f"输入总表没有数据行：{path}")
+        raise ValueError(f"{source}没有数据行。")
 
     grouped = {}
     order = []
     seen_triples = set()
     for index, row in enumerate(raw_rows, start=2):
-        geometry_id = _case_name_from_geometry_id(row.get("geometry_id", ""), index)
+        where = f"{source}第 {index} 行"
+        geometry_id = _case_name_from_geometry_id(row.get("geometry_id", ""), where)
         condition_id = (row.get("condition_id") or "").strip()
         if not condition_id:
-            raise ValueError(f"输入总表第 {index} 行的 condition_id 是空的。")
-        _reject_run_id_separator(condition_id, index, "condition_id")
+            raise ValueError(f"{where}的 condition_id 是空的。")
+        _reject_run_id_separator(condition_id, where, "condition_id")
         altitude_text = (row.get("altitude_m") or "").strip()
-        _reject_run_id_separator(altitude_text, index, "altitude_m")
-        altitude_m = _parse_table_float(altitude_text, index, "altitude_m")
+        _reject_run_id_separator(altitude_text, where, "altitude_m")
+        altitude_m = _parse_table_float(altitude_text, where, "altitude_m")
         if altitude_m < 0:
-            raise ValueError(f"输入总表第 {index} 行的 altitude_m 不能为负。")
+            raise ValueError(f"{where}的 altitude_m 不能为负。")
         geometry = {
-            key: _parse_table_float(row.get(key), index, key)
+            key: _parse_table_float(row.get(key), where, key)
             for key in REQUIRED_GEOMETRY_KEYS
         }
-        section, nose, shape_identity = _shape_from_row(row, index)
-        mach = _parse_table_float(row.get("Ma"), index, "Ma")
-        alpha = _parse_table_float(row.get("alpha_deg"), index, "alpha_deg")
+        section, nose, shape_identity = _shape_from_row(row, where)
+        mach = _parse_table_float(row.get("Ma"), where, "Ma")
+        alpha = _parse_table_float(row.get("alpha_deg"), where, "alpha_deg")
         if mach <= 0:
-            raise ValueError(f"输入总表第 {index} 行的 Ma 必须大于 0。")
+            raise ValueError(f"{where}的 Ma 必须大于 0。")
         if abs(alpha) >= 90:
-            raise ValueError(f"输入总表第 {index} 行的 alpha_deg 绝对值必须小于 90。")
+            raise ValueError(f"{where}的 alpha_deg 绝对值必须小于 90。")
         triple = (geometry_id, condition_id, altitude_text)
         if triple in seen_triples:
             raise ValueError(
-                f"输入总表第 {index} 行与已有行重复："
+                f"{where}与已有行重复："
                 f"{geometry_id}，{condition_id}，altitude_m={altitude_text}。"
             )
         seen_triples.add(triple)
 
         bucket = grouped.get(geometry_id)
         if bucket is None:
-            bucket = {"geometry": geometry, "row": index, "altitudes": {},
+            bucket = {"geometry": geometry, "row": where, "altitudes": {},
                       "section": section, "nose": nose, "shape": shape_identity}
             grouped[geometry_id] = bucket
             order.append(geometry_id)
         elif any(abs(bucket["geometry"][key] - geometry[key]) > 1e-9 for key in REQUIRED_GEOMETRY_KEYS):
             raise ValueError(
-                f"geometry_id {geometry_id} 在第 {bucket['row']} 行和第 {index} 行的几何尺寸不一致。"
+                f"geometry_id {geometry_id} 在 {bucket['row']} 和 {where} 的几何尺寸不一致。"
             )
         elif bucket["shape"] != shape_identity:
             raise ValueError(
-                f"geometry_id {geometry_id} 在第 {bucket['row']} 行和第 {index} 行的翼型/头型不一致："
+                f"geometry_id {geometry_id} 在 {bucket['row']} 和 {where} 的翼型/头型不一致："
                 f"{bucket['shape']} vs {shape_identity}。翼型是几何身份的一部分，"
                 "同一个 geometry_id 只能有一种舵面截面与一种头型。"
             )
         altitude_bucket = bucket["altitudes"].get(altitude_text)
         if altitude_bucket is None:
-            altitude_bucket = {"alt": altitude_m, "conditions": [], "row": index}
+            altitude_bucket = {"alt": altitude_m, "conditions": [], "row": where}
             bucket["altitudes"][altitude_text] = altitude_bucket
         elif abs(altitude_bucket["alt"] - altitude_m) > 1e-9:
             raise ValueError(
@@ -1237,9 +1343,17 @@ def load_cases_from_master_table(path):
                 )
             if abs(old["mach"] - mach) <= 1e-9 and abs(old["alpha"] - alpha) <= 1e-9:
                 raise ValueError(
-                    f"输入总表第 {index} 行与第 {old['row']} 行的马赫数和攻角重复："
+                    f"{where}与 {old['row']} 的马赫数和攻角重复："
                     f"{geometry_id}，altitude_m={altitude_text}。"
                 )
+        altitude_bucket["conditions"].append({
+            "condition_id": condition_id,
+            "mach": mach,
+            "alpha": alpha,
+            "altitude_text": altitude_text,
+            "row": where,
+            "run_id": f"{geometry_id}__{condition_id}__{altitude_text}",
+        })
         altitude_bucket["conditions"].append({
             "condition_id": condition_id,
             "mach": mach,
@@ -1267,7 +1381,7 @@ def load_cases_from_master_table(path):
                 )
                 raise ValueError(
                     f"geometry_id {geometry_id}、altitude_m={altitude_text} 的来流不是完整组合，"
-                    f"一次 DATCOM 调用仍会算完全部搭配。总表还缺：{missing_pairs}。"
+                    f"一次 DATCOM 调用仍会算完全部搭配。本批还缺：{missing_pairs}。"
                 )
             cases.append({
                 "name": geometry_id,
@@ -1283,22 +1397,31 @@ def load_cases_from_master_table(path):
     return cases
 
 
+def input_mode(args):
+    """数据来源：`demo` / `table`（`--input`）/ `database`（默认）。"""
+    if args.demo:
+        return "demo"
+    if args.input:
+        return "table"
+    return "database"
+
+
 def build_cases(args):
     """
     构造算例列表。每一项是一个 dict，键的含义就是全脚本对「算例」的定义：
 
-        name              算例名 = 结果目录名（总表里就是 geometry_id）
+        name              算例名 = 结果目录名（就是 geometry_id）
         geometry          11 个主尺寸（m），已过 normalize_geometry
         mach/alpha/alt    来流：马赫数列表、攻角列表（度）、高度（m）
-        altitude_text     总表里的高度原值（打印用，可能是字符串）
-        conditions        总表这一格的全部 (mach, alpha) 行，CSV 合并时按它对齐
+        altitude_text     高度原值（打印用，可能是字符串）
+        conditions        这一格的全部 (mach, alpha) 行，合并时按它对齐
         le_mode / fin_phase / cruciform_count / xcg / timeout
                           可选覆盖，缺项走 missile_spec.py 的默认值
-        section / nose    这一几何的舵面截面与头型对象，来自输入表的
+        section / nose    这一几何的舵面截面与头型对象，取自库或输入表的
                           fin_section_type 等列（缺列时是 missile_spec.py 的默认值）
 
-    正式运行只读输入表（`--input`，默认 cases.csv）。--demo 的整套演示算例在
-    scripts/demo_cases.py，这里懒导入，正式路径不会加载它。
+    默认从库里取行；`--input <csv>` 改读外部表。`--demo` 的整套演示算例在
+    scripts/demo_cases.py，这里懒导入，下面两条路径都不会加载它。
     """
     if args.demo:
         import demo_cases
@@ -1319,13 +1442,30 @@ def build_cases(args):
     if demo_switches:
         raise ValueError(
             "、".join(demo_switches) + " 只在 --demo 下有效。"
-            "正式运行请把几何和来流写进输入表：" + (args.input or INPUT_TABLE)
+            "正式运行默认从库里取几何与来流；要用外部输入表请加 --input <csv>。"
         )
 
-    input_path = args.input or INPUT_TABLE
-    if not os.path.isabs(input_path):
-        input_path = os.path.join(WORKSPACE_ROOT, input_path)
-    cases = load_cases_from_master_table(input_path)
+    if args.from_db and args.input:
+        raise ValueError("--from-db 与 --input 互斥：要么读库，要么读外部输入表。")
+
+    if input_mode(args) == "database":
+        cases = load_cases_from_database(args.database, args.geometry_id,
+                                         args.altitude, args.condition_id)
+    else:
+        db_switches = [name for name, given in (
+            ("--from-db", args.from_db),
+            ("--geometry-id", args.geometry_id is not None),
+            ("--altitude", args.altitude is not None),
+            ("--condition-id", args.condition_id is not None),
+            ("--database", args.database is not None),
+        ) if given]
+        if db_switches:
+            raise ValueError("、".join(db_switches) + " 只在读库时有效（不要与 --input 同时给）。")
+        input_path = args.input
+        if not os.path.isabs(input_path):
+            input_path = os.path.join(WORKSPACE_ROOT, input_path)
+        cases = load_cases_from_master_table(input_path)
+
     if args.run_id and len(cases) > 1:
         raise ValueError("--run-id 只能用于单个算例；多算例请让脚本自己生成 run_id。")
     for case in cases:
@@ -1337,15 +1477,18 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="按 README 的几何参数与来流条件批量调用 Missile DATCOM 求气动参数。",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="结果写入 data_lib/runs/low/<geometry_id>/："
+        epilog="数据来源：默认直接读库（datcom_task ⋈ geometry ⋈ condition，只读，不落中间表）；"
+               "--input <csv> 改读外部输入表；--demo 用 demo_cases.py 的演示参数。\n"
+               "结果写入 data_lib/runs/low/<geometry_id>/："
                "<geometry_id>_for005.dat、<geometry_id>_for006.dat、<geometry_id>_for022.dat、"
-               "<geometry_id>_aero_coefficients.csv、"
                "<geometry_id>_geometry_check.txt、<geometry_id>_geometry_check.png、"
-               "<geometry_id>_case_params.json、<geometry_id>_datcom.log。"
-               "datcom.exe 运行时使用 data_lib/runs/low/.work 里的 for005.dat。",
+               "<geometry_id>_case_params.json、<geometry_id>_datcom.log，"
+               "以及 <run_id>/run.json（本批每个工况的系数都在这份运行记录里）。"
+               "不再另写 aero_coefficients.csv：系数由 db.py record-review 按工况写进 "
+               "datcom_task。datcom.exe 运行时使用 data_lib/runs/low/.work 里的 for005.dat。",
     )
     parser.add_argument("--demo", action="store_true",
-                        help="使用 scripts/demo_cases.py 里的演示几何、来流和算例，不读取输入总表。"
+                        help="使用 scripts/demo_cases.py 里的演示几何、来流和算例，不读库也不读表。"
                              "--params、--mach、--alpha、--alt、--name 只在此模式下有效。")
     parser.add_argument("--params", nargs="+", metavar="JSON",
                         help="仅 --demo：几何参数 JSON（11 个主尺寸，单位 m），每个文件一个算例。")
@@ -1356,9 +1499,21 @@ def parse_args(argv=None):
                         help="仅 --demo：覆盖攻角列表（度，默认见 demo_cases.DEMO_ALPHA）。")
     parser.add_argument("--alt", type=float,
                         help="仅 --demo：覆盖飞行高度（m，默认见 demo_cases.DEMO_ALTITUDE）。")
-    parser.add_argument("--input", default=INPUT_TABLE, metavar="CSV",
-                        help="输入表路径（默认 data_lib/inputs/cases.csv；相对路径以工作区根为准）。"
-                             "数据库导出的表可以带翼型/头型列，缺列时回落 missile_spec.py 的默认值。")
+    parser.add_argument("--from-db", action="store_true",
+                        help="从库里取几何与来流（不给 --input 时就是默认来源，加这个开关只为明示）。")
+    parser.add_argument("--geometry-id", metavar="ID",
+                        help="只算这个 geometry_id；默认算库里全部低保真任务。")
+    parser.add_argument("--altitude", type=float, metavar="M",
+                        help="只算这个飞行高度（m）；默认算该几何的全部高度。")
+    parser.add_argument("--condition-id", nargs="+", metavar="ID",
+                        help="只算这几个工况（派发器用，保证与它刚领走的行一致）。")
+    parser.add_argument("--database", metavar="DB",
+                        help="库文件路径（默认取 workspace.json 的 database，"
+                             "可用环境变量 MISSILE_DB 覆盖；相对路径以工作区根为准）。")
+    parser.add_argument("--input", default=None, metavar="CSV",
+                        help="改读外部输入表（不给则读库；相对路径以工作区根为准）。"
+                             "表头同 db.py export --format cases-csv 的导出，"
+                             "可多带翼型/头型列，缺列时回落 missile_spec.py 的默认值。")
     parser.add_argument("--run-id", default=None,
                         help="本次批次的 run_id（默认 <geometry_id>__shared__<时间戳>）；"
                              "只在单个算例时允许指定。")
@@ -1387,7 +1542,7 @@ def describe_cases(cases):
         print("    几何  : " + ", ".join(f"{k}={v:g}" for k, v in geometry.items()))
         nose = case.get("nose") or resolve_nose_shape()
         section = case.get("section") or FIN_SECTION
-        print(f"    头型  : {nose.label()}（来自输入表 {nose.key} 列，缺列时用配置区默认值）")
+        print(f"    头型  : {nose.label()}（来自库或输入表的 {nose.key} 列，缺列时用配置区默认值）")
         print(f"    翼型  : {section.describe()}")
 
 
@@ -1410,12 +1565,17 @@ def main(argv=None):
         return 1
 
     print(f"[INFO] 项目根目录 : {PROJECT_ROOT}")
-    input_path = args.input or INPUT_TABLE
-    if not os.path.isabs(input_path):
-        input_path = os.path.join(WORKSPACE_ROOT, input_path)
-    print(f"[INFO] 输入总表   : {input_path}")
-    if args.demo:
-        print("[INFO] 输入来源   : 演示参数（--demo），未读取输入总表")
+    mode = input_mode(args)
+    if mode == "demo":
+        print("[INFO] 数据来源   : 演示参数（--demo），未读取数据库与输入表")
+    elif mode == "table":
+        input_path = args.input
+        if not os.path.isabs(input_path):
+            input_path = os.path.join(WORKSPACE_ROOT, input_path)
+        print(f"[INFO] 输入表     : {input_path}")
+    else:
+        print(f"[INFO] 数据来源   : 数据库 {database_path(args.database)}"
+              "（datcom_task ⋈ geometry ⋈ condition，只读）")
     print(f"[INFO] DATCOM     : {DATCOM_EXE}")
     print(f"[INFO] 结果根目录 : {RESULT_ROOT}")
     print(f"[INFO] 待运行算例 : {len(cases)} 个")
@@ -1467,7 +1627,7 @@ def main(argv=None):
             info = run_one_case(case, work_dir, run_id=run_id)
             print(f"[OK] {name}: {info['n_records']} 条气动系数记录 → {info['out_dir']}")
             summary.append((name, info["n_records"], info["expected"],
-                            info["raw_result"], bool(info.get("csv_path")), run_id))
+                            info["raw_result"], run_id))
         except Exception as exc:  # noqa: BLE001 —— 单算例失败不中断批量
             print(f"[ERROR] 算例 '{name}' 运行失败: {exc}")
             # 失败也要留一份运行记录：派发器与审核都靠它定位原因
@@ -1487,7 +1647,7 @@ def main(argv=None):
             except OSError as write_exc:
                 print(f"[WARN] 写失败运行记录失败: {write_exc}")
             summary.append((name, None, len(case["mach"]) * len(case["alpha"]),
-                            "FAILED", False, run_id))
+                            "FAILED", run_id))
 
     # 清理临时工作目录
     shutil.rmtree(work_dir, ignore_errors=True)
@@ -1496,7 +1656,7 @@ def main(argv=None):
     print("批量运行汇总:")
     print("=" * 70)
     failed = 0
-    for name, n_records, expected, raw, csv_ok, run_id in summary:
+    for name, n_records, expected, raw, run_id in summary:
         if n_records is None:
             failed += 1
             print(f"  [FAIL] {name:<24s} {'-':>6s} 条  运行记录: {run_id}/run.json")
@@ -1504,15 +1664,14 @@ def main(argv=None):
         ok = n_records == expected
         failed += 0 if ok else 1
         state = "OK  " if ok else "WARN"
-        note = "" if csv_ok else f"  ← {archived_filename(name, CSV_NAME)} 未更新（文件被其它程序占用？）"
         print(f"  [{state}] {name:<24s} {n_records:>6d} 条（预期 {expected}）"
-              f"  运行记录: {run_id}/run.json{note}")
+              f"  运行记录: {run_id}/run.json")
     print(f"\n[INFO] 结果目录: {RESULT_ROOT}")
     print(f"[INFO] 每个算例一个子目录：{archived_filename('<geometry_id>', FOR005_NAME)}（实际输入）"
           f" + {archived_filename('<geometry_id>', FOR006_NAME)}（原始输出）"
           f" + {archived_filename('<geometry_id>', FOR022_NAME)}（Tecplot 几何外形）")
-    print(f"[INFO] 每个几何只写一张系数总表 {archived_filename('<geometry_id>', CSV_NAME)}，"
-          f"各高度、各工况都在同一张表里；几何核对、参数快照和 datcom 日志"
+    print(f"[INFO] 气动系数不单独存表：本批已写进 <run_id>/run.json 的 conditions 段，"
+          f"由 db.py record-review 按工况回填 datcom_task。几何核对、参数快照和 datcom 日志"
           f"同样以算例名开头。工作目录 {WORK_SUBDIR} 在结束后删除。")
     return 0 if failed == 0 else 1
 

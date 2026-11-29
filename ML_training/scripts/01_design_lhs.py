@@ -26,7 +26,8 @@
     ① 几何不自洽 → 丢弃（表 2 的区间下 `L_F + C_RF <= L` 恒成立，基本不会触发）；
     ② 被静默钳位 → 丢弃（`C_TW` / `C_TF` 下限是 0，不足 1 mm 会被抬到 1 mm，
        两个不同的设计点会塌成同一个 `geometry_id`）；
-    ③ 通过的行按 6 位小数回填成规范值，再算一次哈希确认稳定。
+    ③ 梢弦不短于根弦 → 丢弃（见下面的 `CHORD_PAIRS`，表 2 没写这条，但下游要求）；
+    ④ 通过的行按 6 位小数回填成规范值，再算一次哈希确认稳定。
 身份计算只借用纯函数，**本脚本不连库、不改库、不调 DATCOM**；入库与幂等由
 `python scripts\\db.py import --table low --file <输出文件>` 负责。
 
@@ -111,6 +112,19 @@ LENGTH_RANGES = (
 )
 
 DESIGN_VARIABLES = LENGTH_RANGES
+
+# ---- 额外的几何可行性约束（表 2 没写，但下游建模与点云要求）----
+# 每片舵的侧视是"后缘垂直于弹轴"的直角梯形，前缘后掠量由弦长派生
+# （`DATCOM/scripts/04_pointnet_demo.py`：sweep_le ≡ c_root - c_tip）。
+# 于是两对弦长不是完全独立：梢弦长于根弦会变成**前掠前缘**，而点云脚本的 24 项自检
+# 硬性要求 c_root > c_tip、SpaceClaim 也会为此告警，故采样阶段直接排除，不制造
+# "DATCOM 算得出、点云建不出"的几何。
+# 前舵本来就不可能违反（C_TW 上限 0.09 < C_RW 下限 0.10）；后舵两区间重叠（0.1–0.4 / 0–0.25），
+# 不筛的话约 18% 的候选会被点云脚本判为不合格。
+CHORD_PAIRS = (
+    ("C_RW", "C_TW"),   # 前舵：根弦 / 梢弦
+    ("C_RF", "C_TF"),   # 后舵：根弦 / 梢弦
+)
 
 # ---- 固定量：舵面翼型段与头型（文献未列，取库内现有几何的配置）----
 FIN_SECTION_TYPE = "hex"
@@ -203,6 +217,10 @@ def canonicalize_geometry(raw: dict, db) -> tuple[dict | None, str]:
         row[name] = params[name]
     row["fin_section_type"] = params["fin_section_type"]
     row["nose_shape"] = params["nose_shape"]
+    # 弦长关系：梢弦必须短于根弦，否则前缘前掠、点云自检判不合格（见 CHORD_PAIRS）
+    for root_key, tip_key in CHORD_PAIRS:
+        if not row[root_key] > row[tip_key]:
+            return None, f"{tip_key} >= {root_key}（梢弦不短于根弦）"
     again = db.identify_geometry(row)
     if again["geometry_id"] != identity["geometry_id"]:
         # 理论上不会发生；真发生了说明量化与哈希对不上，必须停下来看

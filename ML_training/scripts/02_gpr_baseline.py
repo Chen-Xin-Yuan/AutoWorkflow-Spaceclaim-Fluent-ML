@@ -57,7 +57,7 @@ from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import ConstantKernel, Matern, WhiteKernel
 from sklearn.linear_model import Ridge
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
-from sklearn.model_selection import KFold
+from sklearn.model_selection import KFold, LeaveOneGroupOut
 from sklearn.preprocessing import StandardScaler
 
 import matplotlib
@@ -97,6 +97,11 @@ LOG_COLUMNS = GEOMETRY_LENGTH_KEYS + ("le_radius",)
 # 这两个是离散种类，按 one-hot 处理（第一轮只有 hex / cone 各一个水平，列会被常量过滤掉）。
 CATEGORICAL_COLUMNS = ("fin_section_type", "nose_shape")
 
+# ---- 交叉验证口径 ----
+# row      按行随机分折（旧口径：同一几何的 30 个工况会同时出现在训练与测试，指标偏乐观）；
+# geometry 留一几何（每一折留出一只没见过的外形，才是点云/几何模型该报的成绩）。
+CV_MODES = ("row", "geometry")
+DEFAULT_CV = "geometry"
 # ---- 模型 ----
 CV_FOLDS = 10
 RANDOM_STATE = 0
@@ -305,13 +310,21 @@ def metrics_of(y_true: np.ndarray, y_pred: np.ndarray,
 
 
 def cross_validate(x: np.ndarray, y: np.ndarray, folds: int, seed: int,
-                   *, refit_hyper: bool) -> dict:
+                   *, refit_hyper: bool, groups: np.ndarray | None = None) -> dict:
     """返回 {目标指标, 每折指标, 折外预测}，供后续画图和算覆盖率。
 
+    分折口径由 `groups` 决定：
+        不给 `groups`  → `KFold` 按行随机（旧口径；同一几何的 30 个工况会同时出现在
+                         训练与测试，指标偏乐观）；
+        给了 `groups`  → `LeaveOneGroupOut` 留一几何（`groups` 就是 geometry_id 编码）。
     默认口径：超参在全量上优化一次，各折复用（`optimizer=None`）。`refit_hyper`
     为真时逐折重新优化，慢一个数量级，但指标更严格。
     """
-    splitter = KFold(n_splits=folds, shuffle=True, random_state=seed)
+    if groups is None:
+        splitter = KFold(n_splits=folds, shuffle=True, random_state=seed)
+        splits = list(splitter.split(x))
+    else:
+        splits = list(LeaveOneGroupOut().split(x, groups=groups))
     oof_pred = np.zeros_like(y)
     oof_sigma = np.zeros_like(y)
     fold_scores = []
@@ -320,7 +333,7 @@ def cross_validate(x: np.ndarray, y: np.ndarray, folds: int, seed: int,
     if not refit_hyper:
         template = fit_gpr(x, y, optimize=True, seed=seed, n_restarts=N_RESTARTS)
 
-    for index, (train, test) in enumerate(splitter.split(x)):
+    for index, (train, test) in enumerate(splits):
         model = (fit_gpr(x[train], y[train], optimize=True, seed=seed + index,
                          n_restarts=N_RESTARTS)
                  if refit_hyper else clone_with_fixed_hyperparameters(template))
@@ -340,10 +353,13 @@ def cross_validate(x: np.ndarray, y: np.ndarray, folds: int, seed: int,
 
 
 def run_baseline(name: str, factory, x: np.ndarray, y: np.ndarray,
-                 folds: int, seed: int) -> dict:
-    splitter = KFold(n_splits=folds, shuffle=True, random_state=seed)
+                 folds: int, seed: int, groups: np.ndarray | None = None) -> dict:
+    if groups is None:
+        split = KFold(n_splits=folds, shuffle=True, random_state=seed).split(x)
+    else:
+        split = LeaveOneGroupOut().split(x, groups=groups)
     oof = np.zeros_like(y)
-    for train, test in splitter.split(x):
+    for train, test in split:
         model = factory()
         model.fit(x[train], y[train])
         oof[test] = model.predict(x[test])
@@ -353,7 +369,8 @@ def run_baseline(name: str, factory, x: np.ndarray, y: np.ndarray,
 # =============================================================================
 # 5. 出图
 # =============================================================================
-def plot_parity(path: Path, target: str, truth: np.ndarray, pred: np.ndarray) -> None:
+def plot_parity(path: Path, target: str, truth: np.ndarray, pred: np.ndarray,
+                model_label: str = "GPR") -> None:
     limit = PLOT_POINTS_MAX
     if truth.size > limit:
         index = np.linspace(0, truth.size - 1, limit).astype(int)
@@ -365,7 +382,7 @@ def plot_parity(path: Path, target: str, truth: np.ndarray, pred: np.ndarray) ->
     axis.scatter(truth, pred, s=10, alpha=0.55, edgecolors="none")
     axis.plot([low, high], [low, high], "k--", linewidth=1.0, label="y = x")
     axis.set_xlabel(f"{target} (DATCOM)")
-    axis.set_ylabel(f"{target} (GPR, out-of-fold)")
+    axis.set_ylabel(f"{target} ({model_label}, out-of-fold)")
     axis.set_title(f"{target}: cross-validation (out-of-fold)")
     axis.set_xlim(low - 0.04 * span, high + 0.04 * span)
     axis.set_ylim(low - 0.04 * span, high + 0.04 * span)
@@ -411,8 +428,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--database", default=None,
                         help="库文件路径；默认按 db.py 的优先级解析")
+    parser.add_argument("--cv", choices=CV_MODES, default=DEFAULT_CV,
+                        help=f"分折口径（默认 {DEFAULT_CV} = 留一几何；row = 按行随机，指标偏乐观）")
     parser.add_argument("--cv-folds", type=int, default=CV_FOLDS,
-                        help=f"交叉验证折数（默认 {CV_FOLDS}）")
+                        help=f"--cv row 时的折数（默认 {CV_FOLDS}）")
     parser.add_argument("--refit-hyper", action="store_true",
                         help="每折重新优化核超参（慢约 10 倍，指标更严格）")
     parser.add_argument("--max-rows", type=int, default=None,
@@ -445,6 +464,13 @@ def main(argv: list[str] | None = None) -> int:
     x_raw = x_frame.to_numpy(dtype=float)
     scaler_x = StandardScaler().fit(x_raw)
     x_scaled = scaler_x.transform(x_raw)
+    # 留一几何时按 geometry_id 分组；按行随机时 groups=None
+    groups = frame["geometry_id"].to_numpy() if args.cv == "geometry" else None
+    fold_text = (f"留一几何（{frame['geometry_id'].nunique()} 折）" if groups is not None
+                 else f"{args.cv_folds} 折（按行随机）")
+    log_message(f"分折口径：{fold_text}"
+                + ("（测试折是训练时没见过的外形）" if groups is not None
+                   else "（同一几何会同时出现在训练与测试，指标偏乐观）"))
 
     run_id = f"{datetime.now(timezone.utc).strftime(RUN_ID_FORMAT)}_{args.tag}"
     out_dir = Path(args.out) if args.out else OUTPUT_ROOT / run_id
@@ -454,21 +480,23 @@ def main(argv: list[str] | None = None) -> int:
 
     results: dict = {}
     baselines: dict = {}
+    fold_count = args.cv_folds
     for target in TARGETS:
         y_raw = frame[target].to_numpy(dtype=float)
         scaler_y = StandardScaler().fit(y_raw.reshape(-1, 1))
         y_scaled = scaler_y.transform(y_raw.reshape(-1, 1)).ravel()
 
-        log_message(f"[{target}] 交叉验证 {args.cv_folds} 折"
+        log_message(f"[{target}] 交叉验证 {fold_text}"
                     f"（{'逐折优化超参' if args.refit_hyper else '全量超参复用'}）…")
         cv = cross_validate(x_scaled, y_scaled, args.cv_folds, RANDOM_STATE,
-                            refit_hyper=args.refit_hyper)
+                            refit_hyper=args.refit_hyper, groups=groups)
 
         # 折外预测还在标准化空间里，换回原始单位才能报有物理意义的误差
         pred = scaler_y.inverse_transform(cv["oof_pred"].reshape(-1, 1)).ravel()
         sigma = cv["oof_sigma"] * float(scaler_y.scale_[0])
         overall = metrics_of(y_raw, pred, sigma)
         overall["folds"] = cv["folds"]
+        fold_count = len(cv["folds"])
 
         final_model = cv["template"] or fit_gpr(x_scaled, y_scaled, optimize=True,
                                                 seed=RANDOM_STATE, n_restarts=N_RESTARTS)
@@ -501,12 +529,14 @@ def main(argv: list[str] | None = None) -> int:
         if RUN_BASELINES and not args.no_baselines:
             baselines[target] = [
                 run_baseline("ridge", lambda: Ridge(alpha=RIDGE_ALPHA),
-                             x_scaled, y_scaled, args.cv_folds, RANDOM_STATE),
+                             x_scaled, y_scaled, args.cv_folds, RANDOM_STATE,
+                             groups=groups),
                 run_baseline("random_forest",
                              lambda: RandomForestRegressor(
                                  n_estimators=RF_TREES, random_state=RANDOM_STATE,
                                  n_jobs=RF_N_JOBS),
-                             x_scaled, y_scaled, args.cv_folds, RANDOM_STATE),
+                             x_scaled, y_scaled, args.cv_folds, RANDOM_STATE,
+                             groups=groups),
             ]
             for entry in baselines[target]:
                 # 基线是在标准化空间里评估的，R² 可以直接和 GPR 比，RMSE 不能
@@ -523,11 +553,14 @@ def main(argv: list[str] | None = None) -> int:
         "features": feature_names,
         "feature_columns_dropped": "全 NaN / 常数列已在 build_features 里丢掉",
         "cv": {
-            "folds": args.cv_folds,
+            "mode": args.cv,
+            "folds": fold_count,
             "refit_hyper": bool(args.refit_hyper),
             "seed": RANDOM_STATE,
-            "note": ("逐折重新优化核超参" if args.refit_hyper
-                     else "超参一次在全量数据上优化，各折复用；指标略偏乐观"),
+            "note": ("留一几何：测试折是训练时完全没见过的外形" if groups is not None
+                     else "按行随机分折：同一几何会同时出现在训练与测试，指标偏乐观"),
+            "hyperparameter_note": ("逐折重新优化核超参" if args.refit_hyper
+                                    else "超参一次在全量数据上优化，各折复用"),
         },
         "hyperparam_max_iter": HYPERPARAM_MAX_ITER,
         "targets": results,

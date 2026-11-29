@@ -51,6 +51,7 @@ rowcount 原子领取，同时写 `run_id`；进程启动后用 `register_task_p
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import shutil
@@ -74,7 +75,9 @@ CLAIM_LIMIT = 1
 LOOP_INTERVAL_SECONDS = 30
 SPAWN_POLL_SECONDS = 1.0      # 起子进程后等这么久确认它没立刻退出
 DISPATCH_LOG_DIR_REL = "data_lib/runtime/logs"
-BATCH_INPUT_DIR_REL = "data_lib/runtime/batch_inputs"
+# DATCOM 子进程用本进程的解释器（sys.executable）跑，算例脚本直接 import 这三个包。
+# 缺包时若照常领取，会白烧一次重试预算并写一条"环境缺包"的上报单，所以在派发前先探。
+DATCOM_REQUIRED_MODULES = ("pandas", "numpy", "matplotlib")
 TIMEOUT_SECONDS = {
     "spaceclaim": 1800,          # SpaceClaim 冷启动 + 建模 + 验收
     "fluent_meshing": 3600,
@@ -260,7 +263,7 @@ def dispatch_once(conn, stage: str, database: str | None = None) -> str:
     else:
         raise SystemExit(f"未知阶段：{stage}")
     db.mark_task(conn, run, "pending", run_id=run_id,
-                 result_dir=db.workspace_rel(run_dir), log_path=log_rel, keep_claim=True)
+                 log_path=log_rel, keep_claim=True)
 
     try:
         stdout, stderr, code, elapsed = _run_child(command, TIMEOUT_SECONDS[stage],
@@ -438,8 +441,7 @@ def run_claimed(conn, stage: str, geometry_id: str, condition_id: str | None) ->
             command = fluent_meshing_command(conn, geometry_id, run_id, condition_id)
         else:
             raise SystemExit(f"未知阶段：{stage}")
-        db.mark_task(conn, run, "pending", result_dir=db.workspace_rel(run_dir),
-                     log_path=log_rel, keep_claim=True)
+        db.mark_task(conn, run, "pending", log_path=log_rel, keep_claim=True)
         stdout, stderr, code, elapsed = _run_child(
             command, TIMEOUT_SECONDS[stage], conn=conn, run_id=run_id)
     finally:
@@ -543,13 +545,17 @@ def dispatch_datcom_batch(conn, database: str | None = None,
     run_id = batch["run_id"]
     condition_ids = batch["condition_ids"]
 
-    input_path = db.WORKSPACE_ROOT / BATCH_INPUT_DIR_REL / f"{run_id}.csv"
-    db.export_batch_input(conn, geometry_id, condition_ids, input_path)
+    # 不落中间表：脚本自己读库，`--condition-id` 锁住刚领走的这几条，
+    # 免得把同组还没领的行一起算掉（省掉一份会过期的 CSV 副本）。
     command = [
         sys.executable, str(db.WORKSPACE_ROOT / "DATCOM" / "scripts" / "01_batch_datcom.py"),
-        "--input", str(input_path),
+        "--from-db",
+        "--geometry-id", geometry_id,
+        "--condition-id", *condition_ids,
         "--run-id", run_id,
     ]
+    if database:
+        command += ["--database", database]
     stdout, stderr, code, elapsed = _run_child(command, TIMEOUT_SECONDS["datcom"],
                                                conn=conn, run_id=run_id)
     log_rel = _write_dispatch_log(f"datcom_{run_id}", command, stdout, stderr)
@@ -619,6 +625,12 @@ def _feedback_dir(conn, stage: str, run_id: str) -> str | None:
     return db.workspace_rel(candidate) if candidate.exists() else None
 
 
+def missing_datcom_modules() -> list[str]:
+    """DATCOM 算例脚本缺哪些第三方包（空列表 = 齐全）。只查包在不在，不 import。"""
+    return [name for name in DATCOM_REQUIRED_MODULES
+            if importlib.util.find_spec(name) is None]
+
+
 # =============================================================================
 # 4. 命令行
 # =============================================================================
@@ -680,6 +692,18 @@ def main(argv: list[str] | None = None) -> int:
         print("需要 --stage（或用 --run-claimed 作为子进程入口）。", file=sys.stderr)
         return 2
     stage = args.stage
+
+    if stage == "datcom":
+        missing = missing_datcom_modules()
+        if missing:
+            print(
+                "datcom 需要 " + ", ".join(DATCOM_REQUIRED_MODULES)
+                + "，当前解释器缺少：" + ", ".join(missing) + "\n"
+                f"解释器：{sys.executable}\n"
+                "换用装了这些包的 Python（本机 PATH 里的 3.13）后重跑，或先退出当前虚拟环境"
+                "（如 multiagents_workbench\\.venv 不带科学计算栈）。未领取任何任务。",
+                file=sys.stderr)
+            return 2
 
     while True:
         conn = db.connect(db_path)

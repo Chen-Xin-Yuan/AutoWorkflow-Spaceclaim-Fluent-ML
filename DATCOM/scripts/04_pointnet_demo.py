@@ -63,7 +63,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import math
 import os
@@ -84,14 +83,14 @@ from missile_spec import (
 # 输入 / 输出 / 参数配置（命令行参数覆盖这里的运行默认值）
 # --------------------------------------------------------------------------- #
 # 输入：不带 --geometry-id / --params 时，使用 MissileGeometry 的演示默认值。
-# 正式几何读取总表的 11 个主尺寸：L_N L D L_W C_RW C_TW B_W L_F C_RF C_TF B_F。
+# `--geometry-id` 从库里读 16 个参数（11 个主尺寸 + 翼型 + 头型），库是唯一真相源；
+# `--params <json>` 只给 11 个主尺寸，翼型/头型取 missile_spec.py 的默认值。
 # D 是机身直径，脚本内部仍用半径 body_radius = D/2。
 # 路径约定：项目根 = scripts/ 的上一级；工作区根 = 项目根的上一级。
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 WORKSPACE_ROOT = PROJECT_ROOT.parent
-CASES_CSV = WORKSPACE_ROOT / "data_lib" / "inputs" / "cases.csv"
-# `--geometry-id` 的首选来源：数据库（16 个参数的唯一真相源）。
-# 数据库不存在或查不到该几何时，才回落到 CASES_CSV（老体系，只有 11 个主尺寸）。
+# `--geometry-id` 的唯一来源：数据库（16 个参数）。只读打开，查不到就报错，
+# 不再回落到已退役的 data_lib/inputs/cases.csv（老体系，只有 11 个主尺寸）。
 DATABASE = WORKSPACE_ROOT / "data_lib" / "datasets" / "SQLite" / "missile.db"
 DATABASE_ENV = "MISSILE_DB"
 # --outdir 覆盖输出根目录；相对路径仍相对启动时的当前工作目录。
@@ -1751,8 +1750,8 @@ def main_dimensions_from_db(geometry_id: str, database=None):
     """从数据库读该几何的 16 个参数，返回 `(11 主尺寸, 截面对象, 头型对象)`。
 
     数据库是唯一真相源：翼型与头型也按库里的值构造，点云才和 DATCOM、SpaceClaim
-    是同一个外形。返回 `None` 表示数据库不存在或没有这个几何，调用方回落到
-    `cases.csv`（老体系，只有 11 个主尺寸）。
+    是同一个外形。返回 `None` 表示数据库文件不存在或没有这个几何，调用方据此报错
+    （不再回落到已退役的 `data_lib/inputs/cases.csv`）。
     """
     path = Path(os.environ.get(DATABASE_ENV) or database or DATABASE)
     if not path.is_file():
@@ -1782,35 +1781,6 @@ def main_dimensions_from_db(geometry_id: str, database=None):
             max_thickness_tenths=row["max_thickness_tenths"],
         )
     return values, section, resolve_nose_shape(row["nose_shape"])
-
-
-def main_dimensions_from_cases(geometry_id: str) -> dict:
-    """从输入总表取出该 geometry_id 的 11 个主尺寸。各行必须一致。"""
-    if not CASES_CSV.is_file():
-        raise FileNotFoundError(f"找不到输入总表：{CASES_CSV}")
-    with CASES_CSV.open(encoding="utf-8-sig", newline="") as handle:
-        reader = csv.DictReader(handle)
-        header = reader.fieldnames or []
-        missing = [key for key in ("geometry_id", *MAIN_DIMENSIONS) if key not in header]
-        if missing:
-            raise ValueError("输入总表缺少列：" + ", ".join(missing))
-        rows = [row for row in reader if (row.get("geometry_id") or "").strip() == geometry_id]
-    if not rows:
-        raise ValueError(f"输入总表里没有 geometry_id={geometry_id!r}。")
-    parsed = []
-    for row in rows:
-        values = {}
-        for key in MAIN_DIMENSIONS:
-            raw = (row.get(key) or "").strip()
-            if raw == "":
-                raise ValueError(f"geometry_id {geometry_id} 的 {key} 是空的。")
-            values[key] = float(raw)
-        parsed.append(values)
-    first = parsed[0]
-    for other in parsed[1:]:
-        if any(abs(first[key] - other[key]) > 1e-9 for key in MAIN_DIMENSIONS):
-            raise ValueError(f"geometry_id {geometry_id} 的各行主尺寸不一致。")
-    return first
 
 
 def main_dimensions_from_params(path: Path) -> dict:
@@ -1854,15 +1824,14 @@ def main() -> int:
             main_dimensions = main_dimensions_from_params(args.params)
             geometry_id = geometry_id or args.params.stem
         elif geometry_id:
-            # 首选数据库：16 个参数（含翼型与头型）才是这个几何的真实外形
+            # 唯一来源是数据库：16 个参数（含翼型与头型）才是这个几何的真实外形
             from_db = main_dimensions_from_db(geometry_id, args.database)
-            if from_db is not None:
-                main_dimensions, section, nose_shape = from_db
-                print(f"[INFO] 几何参数来自数据库：{geometry_id}")
-            else:
-                print("[INFO] 数据库里没有这个几何，回落到 cases.csv（只有 11 个主尺寸，"
-                      "翼型/头型取 missile_spec.py 默认值）")
-                main_dimensions = main_dimensions_from_cases(geometry_id)
+            if from_db is None:
+                raise ValueError(
+                    f"库里没有几何 {geometry_id}：先 python scripts\\db.py import --table low 导入，"
+                    "或用 §3.3.1 查正确的 geometry_id；只想给 11 个主尺寸就用 --params <json>。")
+            main_dimensions, section, nose_shape = from_db
+            print(f"[INFO] 几何参数来自数据库：{geometry_id}")
         # 几何标识会直接变成子目录名，不能带路径分隔符
         if geometry_id and (
             geometry_id in {".", ".."} or any(sep in geometry_id for sep in ("/", "\\"))

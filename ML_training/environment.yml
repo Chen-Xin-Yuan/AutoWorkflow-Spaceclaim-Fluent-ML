@@ -9,6 +9,14 @@
 #     conda env create -f ML_training\environment.yml
 #     conda run -n aero-ml python -c "import sklearn, scipy, pandas; print('ok')"
 #
+# 建完之后再单独装 PyTorch（CPU 版），它不在 conda 依赖里：
+#     & "D:\Program Files\anaconda3\envs\aero-ml\python.exe" -m pip install ^
+#         --index-url https://download.pytorch.org/whl/cpu torch
+# 为什么用 pip 而不是 conda：官方 CPU 轮子约 200 MB，conda 的 pytorch 会把整套 MKL /
+# CUDA 运行时带进来。本机实测 `torch 2.15.0+cpu`，与 numpy 2.4 / Python 3.11 兼容，
+# `03_pointnet_regression.py` 不需要 GPU。装不上 torch 时其余脚本照常可用——
+# `02` / `04` 只用 numpy / scipy / sklearn。
+#
 # 用 conda-forge 而不是 defaults：避开 Anaconda defaults 频道的商用许可约束，
 # 且 Windows 轮子更全。版本号是 2026-11-28 建库时实测的值（见下方注释），
 # 换机器重建时若某个 pin 在新日期已下架，放宽到同一个小版本即可。
@@ -16,11 +24,11 @@ name: aero-ml
 channels:
   - conda-forge
 dependencies:
-  - python=3.11.18        # 选 3.11 而不是 3.13：将来上 torch / gpytorch / botorch 时轮子更及时
+  - python=3.11.18        # 选 3.11 而不是 3.13：torch 的 Windows 轮子对 3.11 最全
   - numpy=2.4.6
   - scipy=1.17.1
   - pandas=3.1.1
-  - scikit-learn=1.9.1    # GaussianProcessRegressor / KFold / StandardScaler
+  - scikit-learn=1.9.1    # GaussianProcessRegressor / KFold / LeaveOneGroupOut / PCA
   - matplotlib=3.11.2     # 无显示环境用 Agg 后端出图
   - joblib=1.6.0          # 存 model_*.joblib
   # BLAS 必须用 OpenBLAS，不能用默认的 MKL：2026-11-28 实测，本机这个组合下
@@ -29,5 +37,5 @@ dependencies:
   # 换成 OpenBLAS 后 400×400 的 Cholesky 与 GPR 拟合全部正常。
   - libblas=*=*openblas
   - liblapack=*=*openblas
-# 暂不安装：torch / gpytorch / botorch（贝叶斯优化与自定义核才需要）、
-# optuna、mlflow、xgboost。第一版一个都用不上，装多了 environment.yml 反而难复现。
+# 暂不安装：gpytorch / botorch（贝叶斯优化与自定义核才需要）、optuna、mlflow、xgboost。
+# 点云通路只需要 cpu 版 torch（见上方 pip 命令）。

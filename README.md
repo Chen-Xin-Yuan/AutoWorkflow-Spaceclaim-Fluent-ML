@@ -1,8 +1,8 @@
-# 导弹气动流水线 · 人工使用手册
+# 导弹气动流水线 · 使用手册
 
 本文说明如何将数值写入输入表，并在 PowerShell 中按顺序执行命令完成整个流程——建库 → 建模 → 网格生成 → DATCOM 低保真气动，并明确各步骤的产物位置与通过判据。
 
-- 本文只涉及**手工运行**，不涉及派发器、审核子智能体与自动排队（那部分的索引留在附录 A / 附录 B）。
+- 本文主要涉及**手工运行**；派发、审核与自动排队的关键指令集中在 §7.5，脚本索引在附录 A / 附录 B。
 - 所有命令都在**工作区根目录**（`D:\2_my_sci_train`）执行；脚本通过 `__file__` 推导路径，不依赖当前目录。
 - **参数以代码为准**：本文所列默认值来自各脚本前部的「输入 / 输出 / 参数配置」区、schema 默认值与数据库中的实际行。发现文档和代码不一致时改文档，不改代码。
 - ANSYS 安装位置一律从 `AWP_ROOT<数字>` / `AWP_ROOT` / 本机 setup 配置解析，**不得将安装路径写入命令行或本文**。
@@ -17,7 +17,7 @@
 | 2 | 入库 | 表 → `missile.db`，同时计算 `geometry_id` / `condition_id` | `python scripts\db.py import` | `data_lib\datasets\SQLite\missile.db` |
 | 3 | 建模 | 16 个几何参数 → SpaceClaim 模型 `.scdoc` | `node spaceclaim\scripts\missile.mjs` | `data_lib\runs\high\spaceclaim\<run-id>\` |
 | 4 | 网格生成 | `.scdoc` → Fluent 网格 `.msh.h5`（按工况计算边界层） | `cmd /c fluent_meshing\run_meshing.cmd` | `data_lib\runs\high\fluent_meshing\<run-id>\` |
-| 5 | 低保真气动 | 几何 + 来流 → DATCOM 系数表 | `python DATCOM\scripts\01_batch_datcom.py` | `data_lib\runs\low\<geometry_id>\` |
+| 5 | 低保真气动 | 几何 + 来流 → DATCOM 系数（派发链路由 `db.py record-review` 写进 `datcom_task`） | `python DATCOM\scripts\01_batch_datcom.py` | `data_lib\runs\low\<geometry_id>\` |
 | 6 | 高保真求解 | 网格 + 工况 → CFD 系数 | **脚本未实现**（见 §8） | `data_lib\runs\high\fluent_solution\` |
 
 两条关键事实：
@@ -32,7 +32,7 @@
 | 组件 | 要求 | 怎么配 |
 | --- | --- | --- |
 | 操作系统 | Windows | — |
-| Python（管线 / DATCOM） | 3.13，装 `pandas` | PATH 里的 `python` 即可（本机 3.13.14 / pandas 3.0.5）；`scripts\db.py` 只用标准库 |
+| Python（管线 / DATCOM） | 3.13，装 `pandas` / `numpy` / `matplotlib` | PATH 里的 `python` 即可（本机 3.13.14 / pandas 3.0.5）；`scripts\db.py` 只用标准库。**不要**在只装了 Web 框架的虚拟环境（如 `multiagents_workbench\.venv`）里跑 DATCOM / 点云，见 §6 的解释器要求 |
 | Node.js | 18+（SpaceClaim 建模） | `node -v` 能出版本；`spaceclaim\node_modules` 要已就位（`cd spaceclaim; npm install`） |
 | ANSYS SpaceClaim | 2024 R1（本机实测 `AWP_ROOT241`） | 由 `AWP_ROOT<数字>` 解析，或跑一次首次配置（见下） |
 | ANSYS Fluent | 2024 R1，需要 `AWP_ROOT241` | 环境变量设好 |
@@ -388,13 +388,95 @@ node spaceclaim\scripts\missile.mjs --preset data_lib\runs\high\spaceclaim\<run-
 
 常见失败原因：`flat_percent` 取值过低会使尾缘圆角被钳制到下限，并留下无法删除的小碎面（实测 `flat_percent` 60.995 会留下 24 个碎面）；此时应将 `flat_percent` 调整回 64.6 附近后重跑。**几何参数改变后必须重新建模，不得跨 id 复用旧模型。**
 
-### 4.5 可选：点云（供训练使用，手工运行可跳过）
+### 4.5 点云
+
+`DATCOM\scripts\04_pointnet_demo.py` 生成导弹外形点云，并做 24 项几何自检（头锥母线与球冠相切、翼根贴合圆柱段、参考网格封闭等）。几何**只从库读**（16 个参数含翼型/头型），所以点云、DATCOM 卡片、SpaceClaim 模型是同一个外形。
 
 ```powershell
+# 按库里的几何生成（推荐）：产物落到 data_lib\datasets\point_clouds\<geometry_id>\
 python DATCOM\scripts\04_pointnet_demo.py --geometry-id $g
+
+# 只给 11 个主尺寸（JSON，字段名与输入表一致）；翼型/头型取 missile_spec.py 的默认值
+python DATCOM\scripts\04_pointnet_demo.py --params my_case.json
+
+# 常用开关
+python DATCOM\scripts\04_pointnet_demo.py --geometry-id $g -n 65536         # 点数（默认 16384）
+python DATCOM\scripts\04_pointnet_demo.py --geometry-id $g --seed 7         # 换一组采样（默认 0）
+python DATCOM\scripts\04_pointnet_demo.py --geometry-id $g --gauss 0.0002   # 高斯噪声标准差（米，默认 0）
+python DATCOM\scripts\04_pointnet_demo.py --geometry-id $g --preview         # 额外渲染三视图 PNG
+python DATCOM\scripts\04_pointnet_demo.py --geometry-id $g --nose-profile    # 头锥母线放大图（核对锥顶倒角）
+python DATCOM\scripts\04_pointnet_demo.py --geometry-id $g --no-mesh         # 不导出参考网格 obj
+python DATCOM\scripts\04_pointnet_demo.py --geometry-id $g --skip-validate   # 跳过 24 项几何自检
+python DATCOM\scripts\04_pointnet_demo.py --geometry-id $g --tag demo_a      # 改文件名标签
+python DATCOM\scripts\04_pointnet_demo.py --geometry-id $g --outdir <根目录> # 换输出根（仍会建 <geometry_id> 子目录）
+python DATCOM\scripts\04_pointnet_demo.py --geometry-id $g --database <库>   # 换库文件
+
+# 演示模式：既不读库也不读表，用脚本内的基准几何，文件直接平铺在输出根目录
+python DATCOM\scripts\04_pointnet_demo.py
 ```
 
-产物在 `data_lib\datasets\point_clouds\<geometry_id>\`（一个几何一个目录，目录名即标识；不提供 `--geometry-id` 时进入演示模式，直接平铺写入根目录）。
+一个几何一个目录，目录名就是几何标识；文件名前缀由 `--tag` 决定，默认 `<geometry_id>_pointcloud`。`--outdir` 给相对路径时按**当前工作目录**解析（不是工作区根），默认是 `data_lib\datasets\point_clouds`。
+
+#### 批量生成（库里的全部几何 / 指定的几个几何）
+
+`DATCOM\scripts\05_batch_pointcloud.py` 是批处理外壳：它只负责**选几何 → 逐个调用 `04_pointnet_demo.py --geometry-id <id>` → 复核产物 → 汇总**。生成逻辑、点数、24 项自检、目录与文件名全部由 04 决定（派发器调的是同一个脚本），本脚本不定义第二份参数。
+
+```powershell
+# 库里的全部几何各生成一份（一个几何一个目录）
+python DATCOM\scripts\05_batch_pointcloud.py --all
+
+# 先看会做哪些、哪些已经算过（不运行、不写盘）
+python DATCOM\scripts\05_batch_pointcloud.py --all --list
+
+# 断点续跑：已有产物且复核通过的几何跳过
+python DATCOM\scripts\05_batch_pointcloud.py --all --skip-existing
+
+# 只生成指定的几何：可写多个、可重复、也可逗号分隔
+python DATCOM\scripts\05_batch_pointcloud.py -g g48ee1449b30c
+python DATCOM\scripts\05_batch_pointcloud.py -g g48ee1449b30c g14feb65e40ed --no-mesh
+python DATCOM\scripts\05_batch_pointcloud.py -g g48ee1449b30c,g14feb65e40ed
+
+# 从清单文件读几何标识（一行一个；`#` 之后是注释，行内也可用逗号 / 空格分隔）
+python DATCOM\scripts\05_batch_pointcloud.py --ids-file my_ids.txt
+
+# 常用组合：点数 / 并发 / 换输出根 / 写结果清单
+python DATCOM\scripts\05_batch_pointcloud.py --all -n 65536 --jobs 4
+python DATCOM\scripts\05_batch_pointcloud.py --all --outdir D:\tmp\clouds
+python DATCOM\scripts\05_batch_pointcloud.py --all --summary-out data_lib\runtime\pointcloud\summary.json
+```
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--all` | — | 库里全部几何；与 `-g` / `--ids-file` 三选一，必须给一个 |
+| `-g` / `--geometry-id <id...>` | — | 指定几何：可写多个、可重复、可逗号分隔 |
+| `--ids-file <txt>` | — | 从清单文件读几何标识 |
+| `--list` | 关 | 只打印计划（每个几何的现有产物与动作），不运行 |
+| `--skip-existing` | 关 | 已有产物**且复核通过**的跳过；复核不过的照样重跑（04 校验失败时也会写 meta，不能当成已完成） |
+| `--outdir <dir>` | `data_lib\datasets\point_clouds` | 输出根；相对路径按**当前工作目录**解析，传给 04 前已转成绝对路径 |
+| `--database <db>` | 同 §3 的库路径优先级 | 只读打开，本脚本不写库 |
+| `--jobs <n>` | 1 | 同时跑几个子进程（上限 16）；`1` 时输出严格按顺序 |
+| `--timeout <s>` | 600 | 单个几何的超时，超时即判该几何失败 |
+| `--fail-fast` | 关 | 第一个失败就停，未开始的几何不执行 |
+| `--summary-out <json>` | 不写 | 本次结果清单；相对路径按**工作区根**解析 |
+| `-v` / `--verbose` | 关 | 打印每个几何的完整子进程输出 |
+| `-n` / `--seed` / `--gauss` / `--tag` / `--no-mesh` / `--preview` / `--nose-profile` / `--skip-validate` | 不给即用 04 的默认值 | 原样转发给 `04_pointnet_demo.py` |
+
+退出码：`0` 全部成功（含跳过）/ `1` 至少一个几何失败 / `2` 参数或库错误（此时不写任何产物）。
+
+生成后逐个**复核**产物：`<geometry_id>_meta.json` 里的 11 个主尺寸与库内该几何逐项相等、头型一致、24 项自检全过，任一不满足即判该几何失败（失败目录保留，便于查证；`--list` 会把它标成「重跑」）。数据库只读——`geometry_state.cloud_path` 仍由 `review.py` 在审核通过时写入。
+
+| 文件 | 内容 |
+| --- | --- |
+| `<tag>.ply` / `<tag>.xyz` | 点云（二进制 PLY / 文本 XYZ） |
+| `<tag>_labels.txt` | 每点的部件标签：0 头锥 / 1 圆柱弹身 / 2 尾端面 / 3 前组舵面 / 4 后组舵面 |
+| `<tag>_meta.json` | 生成参数、几何摘要、采样分配与 24 项自检结论 |
+| `<tag>.obj` | 参考网格（`--no-mesh` 时不生成；演示模式叫 `missile_surface.obj`） |
+| `preview_missile.png` | 三视图（仅 `--preview`） |
+| `nose_tip_profile.png` | 头锥母线放大图（仅 `--nose-profile`） |
+
+走派发链路时，建模审核要求点云存在，`dispatch.py --stage spaceclaim` 会自动调用这个脚本（带 `--geometry-id`），产物同样落在 `data_lib\datasets\point_clouds\<geometry_id>\`。
+
+它需要 `numpy`（`--preview` / `--nose-profile` 还要 `matplotlib`），请用 PATH 里的 3.13 运行，解释器要求同 §6。
 
 ---
 
@@ -518,31 +600,45 @@ cmd /c fluent_meshing\mesh_check.cmd data_lib\runs\high\fluent_meshing\<run-id>\
 
 ## 6. 第 5 步：DATCOM 低保真气动计算
 
-**入口**：`DATCOM\scripts\01_batch_datcom.py`。本步骤**不需要模型与网格**，只需库中存在几何与来流。使用 PATH 中的 `python`（本机 3.13，已安装 pandas），不依赖 `fluent_meshing\_deps` 或 `.mesh_inspect_deps_313`。
+**入口**：`DATCOM\scripts\01_batch_datcom.py`。本步骤**不需要模型与网格**，只需库中存在几何与来流。使用 PATH 中的 `python`（本机 3.13，已安装 pandas / numpy / matplotlib），不依赖 `fluent_meshing\_deps` 或 `.mesh_inspect_deps_313`。
+
+**解释器要求**：算例脚本与它调用的 `missile_spec.py`、`report.py` 直接 `import` pandas / numpy / matplotlib。`multiagents_workbench\.venv` 之类只装了 Web 框架的虚拟环境**不带这三个包**，在里面跑会立刻失败（`ModuleNotFoundError: No module named 'pandas'`），派发器现在会在领取任务**之前**拦下并说明原因，不会消耗重试预算。
 
 ### 6.1 执行顺序
 
-```powershell
-# 1) 从库导出这一批的输入表（24 列 = 23 列输入去掉 origin、再加 geometry_id / condition_id）
-python scripts\db.py export --format cases-csv --out data_lib\runtime\batch_inputs\all_cases.csv
+脚本**直接读库**（`datcom_task ⋈ geometry ⋈ condition`，只 SELECT，不落中间表），不需要先导出一张 CSV：
 
-# 2) 先确认本批内容：几个几何、几个高度、几组马赫 × 攻角（不写盘）
-python DATCOM\scripts\01_batch_datcom.py --input data_lib\runtime\batch_inputs\all_cases.csv --list
-#    当前输出摘要：算例总数 2（即 2 个几何），每个几何为「1 个高度 × 4 个攻角 = 4 个组合」；
+```powershell
+# 1) 先确认本批内容：几个几何、几个高度、几组马赫 × 攻角（不写盘）
+python DATCOM\scripts\01_batch_datcom.py --list
+#    当前输出摘要：算例总数 1（即 1 个几何），每个几何为「1 个高度 × 4 个攻角 = 4 个组合」；
 #    马赫 0.8、攻角 3/4/5/6 度、高度 0 m，并逐个列出 11 个主尺寸与翼型/头型摘要
 
-# 3) 只生成 for005.dat 与几何核对图，不调用 datcom.exe（验证输入卡片时先执行该步骤）
-python DATCOM\scripts\01_batch_datcom.py --input data_lib\runtime\batch_inputs\all_cases.csv --dry-run
+# 2) 只生成 for005.dat 与几何核对图，不调用 datcom.exe（验证输入卡片时先执行该步骤）
+python DATCOM\scripts\01_batch_datcom.py --dry-run
 
-# 4) 正式运行（当前库导出 8 行 = 2 个几何 × 4 个工况 → 2 次 datcom.exe 调用）
-python DATCOM\scripts\01_batch_datcom.py --input data_lib\runtime\batch_inputs\all_cases.csv
+# 3) 正式运行（当前库 4 行 = 1 个几何 × 1 个高度 × 4 个攻角 → 1 次 datcom.exe 调用）
+python DATCOM\scripts\01_batch_datcom.py
 
-# 演示入口：不读取输入表，使用 DATCOM\scripts\demo_cases.py 中的固定算例
+# 收窄范围：只算一个几何 / 一个高度 / 指定工况（派发器用的就是最后一种）
+python DATCOM\scripts\01_batch_datcom.py --geometry-id g48ee1449b30c
+python DATCOM\scripts\01_batch_datcom.py --geometry-id g48ee1449b30c --altitude 0
+python DATCOM\scripts\01_batch_datcom.py --geometry-id g48ee1449b30c --condition-id c7629485673f6 c808b07935e6d
+
+# 演示入口：既不读库也不读表，用 DATCOM\scripts\demo_cases.py 中的固定算例
 python DATCOM\scripts\01_batch_datcom.py --demo
 python DATCOM\scripts\01_batch_datcom.py --demo --mach 2.0 2.2 --alpha 4.0 6.0 --alt 5000
 ```
 
-`--input` 的相对路径以**工作区根**为准，也支持绝对路径。脚本默认的 `--input` 仍为已退役的 `data_lib\inputs\cases.csv`（18 列，文件已删除），因此**正式运行必须显式指定 `--input`**，否则报「找不到输入总表」。
+**数据来源三选一**：默认读库；`--input <csv>` 改读外部输入表（表头同 `db.py export --format cases-csv` 的导出，相对路径以工作区根为准）；`--demo` 用演示参数。`--from-db` 只是把"读库"写成显式开关，与 `--input` 互斥；`--geometry-id` / `--altitude` / `--condition-id` / `--database` 只在读库时有效。
+
+取数前脚本会比对库内 `meta.schema_version` 与 `scripts/db.py` 的 `SCHEMA_VERSION`，不一致就拒绝运行并提示先执行 `python scripts\db.py init`。
+
+**走派发链路只有一条命令**（自动领批、算、自检、把系数写进 `datcom_task` 并置 `queued`）：
+
+```powershell
+python scripts\dispatch.py --stage datcom --once
+```
 
 ### 6.2 批量规模
 
@@ -558,10 +654,15 @@ python DATCOM\scripts\01_batch_datcom.py --demo --mach 2.0 2.2 --alpha 4.0 6.0 -
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `--input <csv>` | `data_lib\inputs\cases.csv`（已退役，正式运行必给） | 输入表；相对路径以工作区根为准 |
+| `--from-db` | 默认即如此 | 显式声明读库；与 `--input` 互斥 |
+| `--geometry-id <id>` | 全部几何 | 只算这个几何（读库时有效） |
+| `--altitude <m>` | 该几何全部高度 | 只算这个高度（读库时有效） |
+| `--condition-id <id...>` | 该组全部工况 | 只算这几个工况；派发器用它锁住刚领走的行 |
+| `--database <db>` | `workspace.json` 的 `database` | 库文件路径；环境变量 `MISSILE_DB` 可覆盖 |
+| `--input <csv>` | 无（默认读库） | 改读外部输入表；与上面的读库参数互斥 |
 | `--list` | — | 只打印算例与工况组合后退出，不写盘 |
 | `--dry-run` | 关 | 只生成输入卡片到 `data_lib/runs/low/<几何>/`，不调用 `datcom.exe`（会覆盖同名 `_for005.dat`） |
-| `--demo` | 关 | 用 `DATCOM\scripts\demo_cases.py` 的固定算例，不读输入表 |
+| `--demo` | 关 | 用 `DATCOM\scripts\demo_cases.py` 的固定算例，不读库 |
 | `--params <json...>` / `--name <id>` / `--mach` / `--alpha` / `--alt` | 见 `demo_cases.py` | 仅 `--demo` 下有效；`--name` 只能配单个 `--params` |
 | `--run-id <id>` | `<geometry_id>__shared__<UTC 时间戳>` | 只在单个算例时允许指定 |
 | `--timeout <s>` | 300 | 单算例超时秒数 |
@@ -579,22 +680,44 @@ python DATCOM\scripts\01_batch_datcom.py --demo --mach 2.0 2.2 --alpha 4.0 6.0 -
 
 | 文件 | 内容 |
 | --- | --- |
-| `<geometry_id>_aero_coefficients.csv` | **唯一一张系数总表**，各高度、各工况合并（当前 20 列）：`geometry_id` / `condition_id` / `altitude_m` + `马赫数` / `攻角(度)` / `飞行高度(m)` + 11 个主尺寸的中文列 + `升力系数CL` / `阻力系数CD` / `俯仰力矩系数CM` |
 | `<geometry_id>_for005.dat` | 实际输入卡片（可追溯至每一张卡片） |
 | `<geometry_id>_for006.dat` | DATCOM 原始输出 |
 | `<geometry_id>_for022.dat` | Tecplot ASCII 几何外形（单位英尺） |
 | `<geometry_id>_geometry_check.txt` / `.png` | 几何核对图与文本 |
 | `<geometry_id>_case_params.json` | 本批实际使用的参数 |
 | `<geometry_id>_datcom.log` | 运行日志 |
-| `<run_id>\run.json` | 每批一份，含 `shape.fin_section` / `shape.nose_shape`，是该批系数所用翼型与头型的唯一一手记录 |
+| `<run_id>\run.json` | 每批一份：`conditions` 段是本批每个工况的 `CL` / `CD` / `CM`，也是 `shape.fin_section` / `shape.nose_shape` 的唯一一手记录；审核与入库都以它为据 |
+
+**气动系数不单独存表**：脚本不再写 `<geometry_id>_aero_coefficients.csv`。经派发器运行这条链路时，`review.py` 按本批 `run.json` 逐条核判据，再由 `db.py record-review` 把每个工况的 `CL` / `CD` / `CM` 写进 `datcom_task`；手工运行只留下证据目录，不推进数据库状态（见 §7 注意事项）。要查系数就查库（§3.3）。
 
 `datcom.exe` 运行时的 `for005/for006/for022` 放在 `data_lib\runs\low\.work\`，运行结束后删除。
 
-**重跑的覆盖规则**：同名归档按几何命名，后一次覆盖前一次；系数总表是**合并**写的，只替换本次算到的工况行，其他高度、其他工况的旧行保留；历史 `run.json` 不删除、不修改。单个算例失败不会中断整批：汇总中标为 `[FAIL]` 并写一份状态为 `FAILED` 的 `run.json`，整批退出码 1。
+**重跑的覆盖规则**：同名归档按几何命名，后一次覆盖前一次；历史 `<run_id>\run.json` 按批次保留，不删除、不修改；库里的系数以最近一次审核通过的行为准。单个算例失败不会中断整批：汇总中标为 `[FAIL]` 并写一份状态为 `FAILED` 的 `run.json`，整批退出码 1。
 
 ### 6.6 验收
 
 控制台依次打印几何自检（如 `24/24`）、`for022.dat` 反查、系数互校（CL/CD 与 CN/CA、压心），最后输出「批量运行汇总」。退出码 `0` 表示全部通过，`1` 表示存在失败算例。
+
+### 6.7 机器学习（可选）
+
+库里的低保真系数可以直接拿来训练代理模型，输入可以是**点云**（§4.5 生成的
+`data_lib\datasets\point_clouds\<geometry_id>\`）或库里的 11 个尺寸 + 来流。全部细节
+（环境、预处理口径、三个模型、指标与已知限制）见 **`ML_training\README.md`**。
+
+```powershell
+# 1) 点云预处理自检（点云 vs 库参数、部件标签覆盖、采样缓存）
+conda run -n aero-ml python ML_training\scripts\pc_dataset.py --check
+
+# 2) 三个模型，交叉验证默认按几何分组（留一几何：测试折是没见过的新外形）
+conda run -n aero-ml python ML_training\scripts\02_gpr_baseline.py         # 结构化特征 + GPR
+conda run -n aero-ml python ML_training\scripts\04_descriptor_gpr.py       # 点云描述子 + GPR
+conda run -n aero-ml python ML_training\scripts\03_pointnet_regression.py  # PointNet（需 torch）
+```
+
+当前 844 个算例 / 29 个几何下，留一几何口径的 R²（CL/CD/CM）：结构化特征 + GPR
+0.964 / 0.953 / 0.959，点云描述子 + GPR 0.861 / 0.788 / 0.503，PointNet 0.840 / 0.784 / 0.807。
+按行随机分折会把点云模型抬到 0.96～0.999，那是同一外形的点云同时出现在训练与测试造成的
+泄露，不能当成绩。
 
 ---
 
@@ -649,12 +772,12 @@ cmd /c fluent_meshing\run_meshing.cmd `
   --growth-rate $bl.growth_rate --y-plus-target $bl.y_plus_target
 if ($LASTEXITCODE -ne 0) { throw "网格失败，请查看 data_lib\runs\high\fluent_meshing\$meshRunId\supervisor.log" }
 
-# ===== 5) DATCOM（与建模/网格无关，可单独跑；这里按全库批量）=====
-python DATCOM\scripts\01_batch_datcom.py --input $csv --list
-python DATCOM\scripts\01_batch_datcom.py --input $csv
+# ===== 5) DATCOM（与建模/网格无关，可单独跑；这里只算本几何）=====
+python DATCOM\scripts\01_batch_datcom.py --geometry-id $g --list
+python DATCOM\scripts\01_batch_datcom.py --geometry-id $g
 if ($LASTEXITCODE -ne 0) { throw "DATCOM 存在失败算例，请查看 data_lib\runs\low\$g\${g}_datcom.log" }
 
-"全流程完成：模型 $modelRunId / 网格 $meshRunId / 系数 data_lib\runs\low\$g\${g}_aero_coefficients.csv"
+"全流程完成：模型 $modelRunId / 网格 $meshRunId / 系数已写入 datcom_task（用 §3.3.1 查询）"
 ```
 
 注意事项：
@@ -663,6 +786,44 @@ if ($LASTEXITCODE -ne 0) { throw "DATCOM 存在失败算例，请查看 data_lib
 - 手工运行**不推进数据库状态**：状态推进仅由 `scripts\dispatch.py` 完成，写库只有 `scripts\db.py` 一个入口。手工运行生成的目录是证据，不构成入库结果。
 - 目录与文件均为**独占创建**：`--run-dir`、`--out`、运行目录三者只要已存在即失败。重跑请更换新的时间戳（上面的 `$stamp` 每次都会变化）。
 - 失败时先检查目录内的日志：建模查看 `run.json` / `diagnostic.txt`，网格查看 `supervisor.log` / `pipeline.log`，DATCOM 查看 `_datcom.log`。经派发器运行时，失败目录会被移至 `feedback\<stage>\<run-id>\`；手工运行不会被移动。
+
+### 7.5 自动化链路的关键指令
+
+上面是"自己跑一遍"的手工链。要让库自己排队、执行、审核、入库，用下面这组命令——状态只由 `watch.py`（排队）/ `dispatch.py`（执行）/ `review.py`（判定）推进，写库仍只经 `db.py`。
+
+```powershell
+# ---- 派发：领一条、跑、审核、入库 ----
+python scripts\dispatch.py --stage datcom --once          # 低保真：领一批（同一几何 + 同一高度）算完并写回 datcom_task
+python scripts\dispatch.py --stage spaceclaim --once      # 建模
+python scripts\dispatch.py --stage fluent_meshing --once  # 网格（按工况）
+python scripts\dispatch.py --stage datcom                 # 不加 --once = 循环跑，空闲时等 --interval 秒（默认 30）
+python scripts\dispatch.py --stage datcom --interval 5    # 缩短空转间隔
+python scripts\dispatch.py --stage fluent_meshing --spawn # 领一条后立刻起独立子进程返回（watch.py 用的模式）
+python scripts\dispatch.py --stage datcom --once --database data_lib\datasets\SQLite\missile.db
+python scripts\dispatch.py --stage datcom --once --ignore-control   # 忽略 control 的 paused/stopped，仅供单次调试
+
+# ---- 推进器：补建任务行、拉起网格子进程、僵死回收、修理超时上报 ----
+python scripts\watch.py --once
+python scripts\watch.py --interval 30
+python scripts\watch.py --once --no-dispatch    # 只巡检，不真起 Fluent
+
+# ---- 启停开关：写 control 表，dispatch / watch 都认；优先级 task > stage > workflow ----
+python scripts\control.py status
+python scripts\control.py pause --target workflow:high --reason "换网格参数"
+python scripts\control.py start --target workflow:high
+python scripts\control.py stop  --target stage:fluent_meshing --reason "收工"
+
+# ---- 审核：先只看判据，确认后加 --record 才入库 ----
+python scripts\review.py --kind datcom --run-id <run_id>
+python scripts\review.py --kind datcom --run-id <run_id> --record
+python scripts\review.py --kind mesh   --run-id <run_id> --record
+```
+
+- `--stage` 只接受 `spaceclaim` / `fluent_meshing` / `fluent_solution` / `datcom`。`fluent_solution` 尚未实现：派发器明确拒绝启动并写一条 `open` 上报单，不假装成功。
+- `dispatch.py` 跑完把行置回 `pending` 等审核；`datcom` 是特例——它没有 LLM 审核子智能体，跑完立刻调 `review.py --kind datcom --record` 自检入库，通过即 `queued`（已完成）。
+- 审核被拒会置 `repairing` 并重试；累计被拒超过自修预算（`SELF_REPAIR_BUDGET` = 2）才置 `blocked`（未完成）并写上报单，人工处理完用 `python scripts\db.py requeue --stage datcom --geometry-id <id> --condition-id <cid> --resolve-reports` 放回队列。
+- `datcom` 的子进程用**当前解释器**跑，需要 pandas / numpy / matplotlib；缺包时派发器在领取任务**之前**就退出（退出码 2），不消耗重试预算（见 §6 的解释器要求）。
+- 看结果：`python scripts\db.py check`（46 项自检）、§3.3.1 的导出表，或直接查任务表。
 
 ---
 
@@ -689,6 +850,7 @@ if ($LASTEXITCODE -ne 0) { throw "DATCOM 存在失败算例，请查看 data_lib
 | --- | --- | --- |
 | 入库 | `新增…/已存在跳过…` 打印完成且未出现「有错行」 | `python scripts\db.py check` |
 | 建模 | 逐条判据全 `通过`，`run.json.status` = `PASSED` | `runs\high\spaceclaim\<run-id>\run.json` |
+| 点云 | 24 项几何自检全 `PASS`；批量汇总结尾「失败 0」 | `datasets\point_clouds\<geometry_id>\<geometry_id>_pointcloud_meta.json` 的 `checks` |
 | 网格 | stdout 最后一行 `status` 为 `PASSED`（两道独立检查） | `runs\high\fluent_meshing\<run-id>\supervisor.log` |
 | DATCOM | 「批量运行汇总」无 `[FAIL]` | `runs\low\<geometry_id>\<geometry_id>_datcom.log` |
 
@@ -708,7 +870,9 @@ if ($LASTEXITCODE -ne 0) { throw "DATCOM 存在失败算例，请查看 data_lib
 | 网格报 `no python 3.10/3.11 interpreter found` | PyFluent 仅支持 3.10/3.11；请写入 `fluent_meshing\.python-path` 或设置 `FLUENT_MESH_PYTHON` |
 | `运行目录已存在` / `--out 指向的文件已存在` | 独占创建。请更换新的 `--run-id`，或确认未被占用后删除该空目录 |
 | `目录无法删除` | `.\scripts\find-directory-owner.ps1 -Path <目录>` 查明占用该目录的进程 |
-| DATCOM 报「找不到输入总表」 | 未指定 `--input`（默认的 `cases.csv` 已退役并删除） |
+| DATCOM 报 `ModuleNotFoundError: No module named 'pandas'` | 用错了解释器：DATCOM 需要 pandas / numpy / matplotlib。退出当前虚拟环境，用 PATH 里的 3.13 重跑（见 §6 的解释器要求） |
+| DATCOM 报「找不到输入表」 | 给了 `--input` 但路径不对（默认读库，不给 `--input` 就不会读表） |
+| DATCOM 报 `schema_version … 不一致` | 库文件是旧结构，先执行 `python scripts\db.py init` 完成迁移 |
 | DATCOM 汇总里「预期 1 条 / 实际 2 条」 | 每个几何每个高度仅提供了一个攻角，需补充至两个及以上 |
 | `import` 报「第 N 行：…」整份未写入 | 修改输入表；`import` 中只要有一行不合规则整份不写 |
 | `运行 scripts is disabled on this system` | 用 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run.ps1 <mode> ...`，或直接使用本文中的原始命令 |
@@ -748,8 +912,8 @@ if ($LASTEXITCODE -ne 0) { throw "DATCOM 存在失败算例，请查看 data_lib
 | 文件 | 作用 | 常用调用 |
 | --- | --- | --- |
 | `db.py` | **唯一写库入口**。建表与自检、16 参数规范化与哈希身份、`import` / `export`、原子领取、记审核、上报单、重排、启停表、`gc` | `python scripts\db.py check`、`python scripts\db.py import --table low` |
-| `watch.py` | 唯一推进器。只认 `queued`，把它推到下一个流程；建模过审后为每个工况新建 `pending` 的 `mesh_task` 行、启动网格子进程、僵死回收、恢复被 `gc` 删除过产物的行，并在输出里提示 `blocked`（未完成）的行 | `python scripts\watch.py --once` |
-| `dispatch.py` | 执行器。原子领取一条 `pending`、拼装命令行、启动子进程、超时终止整棵进程树、成功后置回 `pending` | `python scripts\dispatch.py --stage spaceclaim --once` |
+| `watch.py` | 唯一推进器。只认 `queued`，把它推到下一个流程；建模过审后为每个工况新建 `pending` 的 `mesh_task` 行、启动网格子进程、僵死回收、恢复被 `gc` 删除过产物的行，并在输出里提示 `blocked`（未完成）的行 | `python scripts\watch.py --once`（全部指令见 §7.5） |
+| `dispatch.py` | 执行器。原子领取一条 `pending`、拼装命令行、启动子进程、超时终止整棵进程树、成功后置回 `pending`；`datcom` 阶段跑完立即自检入库 | `python scripts\dispatch.py --stage datcom --once`（全部指令见 §7.5） |
 | `control.py` | 启停开关（`start` / `pause` / `stop` / `status`），`stop` 确认进程已终止后才修改状态 | `python scripts\control.py status` |
 | `review.py` | 审核判据，四个 `kind`（`model` / `mesh` / `solution` / `datcom`）各一套确定性检查；加 `--record` 才写入数据库 | `python scripts\review.py --kind mesh --run-id <run_id> --record` |
 | `train.py` | 训练一轮并提取补点（当前为 k-NN 占位实现） | `python scripts\train.py --dry-run` |

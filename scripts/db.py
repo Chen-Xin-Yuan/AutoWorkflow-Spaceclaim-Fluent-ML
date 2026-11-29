@@ -79,7 +79,7 @@ DEFAULT_DATABASE_REL = "data_lib/datasets/SQLite/missile.db"
 DATCOM_SCRIPTS_DIR = WORKSPACE_ROOT / "DATCOM" / "scripts"
 
 # ---- 库连接参数 ----
-SCHEMA_VERSION = "5"
+SCHEMA_VERSION = "6"
 JOURNAL_MODE = "WAL"          # 允许读写并发，`-wal` / `-shm` 不入版本库
 BUSY_TIMEOUT_MS = 5000        # 等锁上限，超时即报错，不重试到天荒地老
 FOREIGN_KEYS = True
@@ -351,7 +351,7 @@ CREATE TABLE IF NOT EXISTS cfd_task (
   CL REAL, CD REAL, CM REAL,
   converged    INTEGER,              -- 0/1，求解阶段填
   residual     REAL,                 -- 连续性残差
-  run_id       TEXT, result_dir TEXT, log_path TEXT,
+  run_id       TEXT, log_path TEXT,
   claimed_at   TEXT,
   repair_started_at TEXT,
   review_id    TEXT REFERENCES review(review_id),
@@ -367,7 +367,7 @@ CREATE TABLE IF NOT EXISTS datcom_task (
   status       TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ({TASK_STATUS_ENUM_SQL})),
   attempts     INTEGER NOT NULL DEFAULT 0,
   CL REAL, CD REAL, CM REAL,
-  run_id       TEXT, result_dir TEXT, log_path TEXT,
+  run_id       TEXT, log_path TEXT,
   claimed_at   TEXT,
   repair_started_at TEXT,
   review_id    TEXT REFERENCES review(review_id),
@@ -830,11 +830,79 @@ def _migrate_4_to_5(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _migrate_5_to_6(conn: sqlite3.Connection) -> None:
+    """5→6：`cfd_task` / `datcom_task` 去掉 `result_dir`。
+
+    运行目录由 `run_id` 唯一确定，再存一列路径只会和 run_id 漂移；DATCOM 的系数已经
+    按工况写进 `datcom_task`（`CL` / `CD` / `CM`），不需要再用目录指针指出"结果在哪张
+    CSV 里"。`log_path` 保留：日志文件名不总等于 `<run_id>.log`，仍需直接可查。
+
+    `cfd_task` 一并去掉，两张任务表列结构保持一致。SQLite 删不掉列上的历史数据，所以
+    走"建新表 → 按列名拷数据（不拷 `result_dir`）→ 删旧表 → 改名"。迁移前后核对行数；
+    任何一步不符即回滚并报错。`result_dir` 里的旧值不迁出、也不另存：它指向的目录仍
+    留在 `data_lib/runs/` 下，需要时按 `run_id` 就能找到。
+    """
+    rebuilt = ("cfd_task", "datcom_task")
+    dropped = "result_dir"
+    before = {name: _row_count(conn, name) for name in rebuilt}
+    conn.commit()
+    # 重建期间不查外键：临时表名会让 `geometry` / `review` 的引用短暂悬空。
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        for table, extra_column in (("cfd_task", "converged INTEGER, residual REAL,"),
+                                    ("datcom_task", "")):
+            conn.execute(f"""
+                CREATE TABLE {table}_v6 (
+                  geometry_id  TEXT NOT NULL REFERENCES geometry(geometry_id),
+                  condition_id TEXT NOT NULL REFERENCES condition(condition_id),
+                  status       TEXT NOT NULL DEFAULT 'pending'
+                               CHECK (status IN ({TASK_STATUS_ENUM_SQL})),
+                  attempts     INTEGER NOT NULL DEFAULT 0,
+                  CL REAL, CD REAL, CM REAL, {extra_column}
+                  run_id       TEXT, log_path TEXT,
+                  claimed_at   TEXT,
+                  repair_started_at TEXT,
+                  review_id    TEXT REFERENCES review(review_id),
+                  origin       TEXT NOT NULL DEFAULT 'human'
+                               CHECK (origin IN ('human','active_learning')),
+                  round_id     TEXT REFERENCES training_round(round_id),
+                  created_at   TEXT NOT NULL, updated_at TEXT NOT NULL,
+                  PRIMARY KEY (geometry_id, condition_id)
+                )
+            """)
+        # 按列名逐列拷：v5 的列顺序与新表不同（少了一列），按位置拷会错位。
+        for table in rebuilt:
+            columns = [row["name"] for row in conn.execute(f"PRAGMA table_info({table})")
+                       if row["name"] != dropped]
+            names = ", ".join(columns)
+            conn.execute(f"INSERT INTO {table}_v6({names}) SELECT {names} FROM {table}")
+        for table in rebuilt:
+            conn.execute(f"DROP TABLE {table}")
+            conn.execute(f"ALTER TABLE {table}_v6 RENAME TO {table}")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+
+    after = {name: _row_count(conn, name) for name in rebuilt}
+    lost = {name: f"{before[name]} → {after[name]}"
+            for name in before if before[name] != after[name]}
+    if lost:
+        raise SystemExit(f"迁移 5→6 前后行数不一致：{lost}")
+    for table in rebuilt:
+        if dropped in _table_columns(conn, table):
+            raise SystemExit(f"迁移 5→6 后 {table} 仍然有 {dropped} 列")
+    conn.commit()
+
+
 SCHEMA_MIGRATIONS = {
     "1": _migrate_1_to_2,
     "2": _migrate_2_to_3,
     "3": _migrate_3_to_4,
     "4": _migrate_4_to_5,
+    "5": _migrate_5_to_6,
 }
 # 每一步迁移把库补到哪一版：`cmd_init` 跑完 `SCHEMA_MIGRATIONS[旧版]` 后写这个值。
 # 它必须与 `SCHEMA_MIGRATIONS` 的键一一对上（`check` 会校验），否则链条会断在半路。
@@ -843,6 +911,7 @@ SCHEMA_MIGRATION_TARGETS = {
     "2": "3",
     "3": "4",
     "4": "5",
+    "5": "6",
 }
 
 
@@ -2409,33 +2478,6 @@ def claim_datcom_batch(conn: sqlite3.Connection) -> dict | None:
             "condition_ids": claimed, "run_id": run_id}
 
 
-def export_batch_input(conn: sqlite3.Connection, geometry_id: str,
-                       condition_ids: list[str], out_path: Path) -> Path:
-    """给一次 DATCOM 批次写入口表（23+2 列，直接喂 `01_batch_datcom.py --input`）。"""
-    placeholders = ", ".join("?" for _ in condition_ids)
-    rows = conn.execute(
-        f"SELECT t.geometry_id, t.condition_id, g.*, c.mach, c.alpha_deg, c.altitude_m,"
-        f" c.label AS condition_label FROM datcom_task t"
-        " JOIN geometry g ON g.geometry_id = t.geometry_id"
-        " JOIN condition c ON c.condition_id = t.condition_id"
-        f" WHERE t.geometry_id=? AND t.condition_id IN ({placeholders})"
-        " ORDER BY c.mach, c.alpha_deg",
-        (geometry_id, *condition_ids),
-    ).fetchall()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding=CSV_ENCODING, newline="") as handle:
-        writer = csv.writer(handle, lineterminator=CSV_NEWLINE)
-        writer.writerow(EXPORT_CASES_HEADER)
-        for row in rows:
-            writer.writerow(
-                [row["geometry_id"]]
-                + [row[key] for key in (*GEOMETRY_LENGTH_KEYS, *CSV_FIN_COLUMNS, NOSE_SHAPE_KEY)]
-                + [row["mach"], row["alpha_deg"], row["altitude_m"]]
-                + [row["condition_id"], row["condition_label"]]
-            )
-    return out_path
-
-
 # ---- 运行记录与僵死回收 ----
 def pid_alive(pid: int) -> bool:
     """进程是否还活着。
@@ -2534,7 +2576,6 @@ def mark_task(
     *,
     bump_attempts: bool = False,
     run_id: str | None = None,
-    result_dir: str | None = None,
     log_path: str | None = None,
     keep_claim: bool = False,
     repair_started_at: str | None = None,
@@ -2546,9 +2587,9 @@ def mark_task(
     `claimed_at` 的清理与状态推进写在同一事务里——否则会留下"状态已变、还挂着领取
     标记"的行，watch 的僵死回收会把它误判成进程崩了。
 
-    `result_dir` / `log_path` 只在表里真有这两列时才写：`mesh_task` 的运行目录由
-    `run_id` 唯一确定，不重复存列（存了就会和 `run_id` 漂移）。自己提交：状态推进
-    必须当场落地，不能靠调用方后续 commit。
+    `log_path` 只在表里真有这一列时才写：运行目录由 `run_id` 唯一确定，不重复存目录
+    列（存了就会和 `run_id` 漂移）。自己提交：状态推进必须当场落地，不能靠调用方后续
+    commit。
 
     `repair_started_at` 与状态同一个 UPDATE 写：置 `repairing` 时记下此刻（修理超时
     从这里算起，不是从 `updated_at`——那可能是几周前的历史时刻），离开 `repairing`
@@ -2589,8 +2630,6 @@ def mark_task(
         conn.execute(f"UPDATE {table} SET attempts=attempts+1 WHERE {where}", key)
     if run_id is not None:
         conn.execute(f"UPDATE {table} SET run_id=? WHERE {where}", (run_id, *key))
-    if result_dir is not None and "result_dir" in columns:
-        conn.execute(f"UPDATE {table} SET result_dir=? WHERE {where}", (result_dir, *key))
     if log_path is not None and "log_path" in columns:
         conn.execute(f"UPDATE {table} SET log_path=? WHERE {where}", (log_path, *key))
     conn.commit()
@@ -3407,13 +3446,17 @@ def _check_artifact_path(rel_path: str, geometry_id: str, stage: str) -> Path:
     """产物路径安全检查：工作区内、在规定的运行根下、文件名以 `geometry_id` 开头。
 
     高保真三个阶段在 `data_lib/runs/high/<stage>/`；低保真的归档按几何放在
-    `data_lib/runs/low/<geometry_id>/`（DATCOM 的归档名不带 run_id）。
+    `data_lib/runs/low/<geometry_id>/<run_id>/`（DATCOM 一次调用覆盖多个工况）。
 
     **网格阶段例外**：Fluent 工作流的默认产物名是 `missile_mesh.msh.h5`（由
     `fluent_meshing/mesh_missile.py` 的 `MESH_NAME` 决定），不以 `geometry_id` 开头。
     它落在 `runs/high/fluent_meshing/<run_id>/` 这个由库内 run_id 唯一确定的目录里，
     归属已经由目录和 run_id 保证，所以这里只要求文件名以 `.msh.h5` 结尾。
     `dispatch.py` 现在还会显式传 `--out <geometry_id>_mesh.msh.h5`，新运行仍然带前缀。
+
+    **低保真例外**：DATCOM 的审核产物是运行记录 `run.json`——系数已经按工况写进
+    `datcom_task`，没有第二份 CSV 可指。`run.json` 是每批固定名，归属同样由
+    `data_lib/runs/low/<geometry_id>/<run_id>/` 这层目录保证。
     """
     path = (WORKSPACE_ROOT / rel_path).resolve()
     try:
@@ -3430,6 +3473,9 @@ def _check_artifact_path(rel_path: str, geometry_id: str, stage: str) -> Path:
     if stage == "fluent_meshing":
         if not path.name.endswith(".msh.h5"):
             raise WriteError(f"网格产物必须是 .msh.h5：{path.name}")
+    elif stage == "datcom":
+        if path.name != "run.json" and not path.name.startswith(geometry_id):
+            raise WriteError(f"低保真产物必须是 run.json 或以 {geometry_id} 开头：{path.name}")
     elif not path.name.startswith(geometry_id):
         raise WriteError(f"产物文件名必须以 {geometry_id} 开头：{path.name}")
     if not path.exists():
@@ -3561,11 +3607,11 @@ def record_review(conn: sqlite3.Connection, payload: dict) -> dict:
         if verdict == "passed":
             conn.execute(
                 f"UPDATE {table} SET status=?, CL=?, CD=?, CM=?, run_id=?,"
-                " result_dir=COALESCE(?, result_dir), log_path=COALESCE(?, log_path),"
+                " log_path=COALESCE(?, log_path),"
                 f" review_id=?, claimed_at=NULL, {REPAIR_STARTED_COLUMN}=NULL, updated_at=?"
                 " WHERE geometry_id=? AND condition_id=?",
                 (target_status, payload.get("CL"), payload.get("CD"), payload.get("CM"),
-                 run_id, payload.get("result_dir"), payload.get("log_path"),
+                 run_id, payload.get("log_path"),
                  review_id, stamp, geometry_id, condition_id),
             )
             if kind == "solution":

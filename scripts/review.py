@@ -809,10 +809,10 @@ def review_datcom(conn, run_id: str) -> dict:
         detail += "：" + "; ".join((geometry_checks.get("messages") or [])[:3])
     _check(checks, "几何核对没有未通过项", failed == 0, detail)
 
-    # 判据 2：系数表行数 == 本批领取的工况数
+    # 判据 2：运行记录里的工况数 == 本批领取的工况数
     conditions = manifest.get("conditions") or []
-    _check(checks, "系数表行数等于本批工况数", len(conditions) == len(rows),
-           f"表里 {len(conditions)} 行，库里 {len(rows)} 个工况")
+    _check(checks, "运行记录里的工况数等于本批工况数", len(conditions) == len(rows),
+           f"记录里 {len(conditions)} 行，库里 {len(rows)} 个工况")
 
     # 判据 3：每行的马赫数 / 攻角 / 高度都能对上库里的 condition
     wanted = {row["condition_id"]: row for row in rows}
@@ -847,9 +847,16 @@ def review_datcom(conn, run_id: str) -> dict:
     _check(checks, "卡片用的翼型/头型与库内参数一致", not wrong,
            "一致（DATCOM 卡片只保留 0.01% 格点）" if not wrong else "; ".join(wrong))
 
-    csv_path = run_dir / f"{geometry_id}_aero_coefficients.csv"
-    artifact = _fingerprint(csv_path) if csv_path.exists() else None
-    _check(checks, "系数总表存在", artifact is not None, str(csv_path))
+    # 判据 6：每个工况的三个系数都在运行记录里。
+    # 系数只有这一个来源：`db.py record-review` 按工况把它们写进 `datcom_task`，
+    # 不再另存一张 CSV，所以这里核的就是准备入库的那几个数。
+    missing = [item.get("condition_id") for item in conditions
+               if any(item.get(key) is None for key in ("CL", "CD", "CM"))]
+    _check(checks, "每个工况都有 CL / CD / CM", not missing,
+           "都在" if not missing else "缺系数：" + ", ".join(str(item) for item in missing[:5]))
+
+    # 审核产物就是这份运行记录：它是系数的唯一一手来源，也是失败时的定位依据。
+    artifact = _fingerprint(manifest_path)
 
     per_condition = []
     for item in conditions:
@@ -861,7 +868,7 @@ def review_datcom(conn, run_id: str) -> dict:
             "CL": item.get("CL"), "CD": item.get("CD"), "CM": item.get("CM"),
         })
     return _verdict(conn, "datcom", geometry_id, None, run_id, checks, artifact,
-                    {"conditions": per_condition, "result_dir": db.workspace_rel(run_dir)})
+                    {"conditions": per_condition})
 
 
 REVIEWERS = {

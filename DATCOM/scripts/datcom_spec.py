@@ -27,7 +27,7 @@ WORK_SUBDIR = ".work"
 # =============================================================================
 # 2. 归档叶子名（算例目录里实际文件名是 <算例名>_<叶子名>）
 # =============================================================================
-CSV_NAME = "aero_coefficients.csv"
+# 气动系数不在这里：它只写进 <run_id>/run.json，再由 db.py 按工况回填 datcom_task。
 PARAMS_NAME = "case_params.json"
 GEOMETRY_TXT_NAME = "geometry_check.txt"   # 几何模型核对报告
 GEOMETRY_PNG_NAME = "geometry_check.png"   # 几何三视图（侧视 / 俯视 / 前视）
